@@ -317,8 +317,9 @@ try:
         if args.seconds and world.current_time>=args.seconds:
             print('SCOUT_COMPLETED',flush=True)
             break
-except Exception:
+except Exception as error:
     import traceback
+    print('SCOUT_ERROR '+type(error).__name__+': '+str(error),flush=True)
     traceback.print_exc()
     sys.stderr.flush()
     raise

@@ -78,7 +78,9 @@ Fast DDS 使用 `configs/fastdds_udp.xml` 的本机 UDP 配置。默认 `ROS_DOM
 
 普通仿真没有自动启动转圈；只有显式 `--motion-test` 才会生成测试转向，算法的 MOVE/ALIGN、LOOK 仍可发送转向指令。排查时先独立启动仿真，确认 `cmd_received=0`、`applied_v_w=[0,0]` 时是否发生物理偏航，再启动算法并对齐第一条非零指令与算法 EXEC 状态。
 
-RTX 完整扫描缓冲区采用 `transformPoints=True`，由传感器输出世界坐标；桥接端以 `odom` 发布，避免把扫描再次乘以读取时刻的机器人姿态。物理安装坐标系 `base_link→livox_frame` 仍保留，供算法查询射线原点。点云时间使用 `outputTimestamp=True` 返回的最大采集时间（纳秒转秒），不再用读取时间替换；旧缓冲区不重复发布，LiDAR 读取也不再依赖热相机采样频率。非空点云缺少有效时间戳会明确报错，不发布错位数据。此改动不增加 SLAM，也不宣称完成逐点去畸变。
+RTX 完整扫描缓冲区采用 `transformPoints=True`，由传感器输出世界坐标；桥接端以 `odom` 发布，避免把扫描再次乘以读取时刻的机器人姿态。物理安装坐标系 `base_link→livox_frame` 仍保留，供算法查询射线原点。点云时间使用 `outputTimestamp=True` 返回的最大有效采集时间（纳秒转秒），不再用读取时间替换；旧缓冲区不重复发布，LiDAR 读取也不再依赖热相机采样频率。Isaac 4.5 启动时可能出现 UINT64_MAX 未填充项：过滤其时间戳和对应点，全帧无效则等待下一帧，不终止物理仿真。缺少时间戳字段、XYZ/时间戳数量不匹配仍明确报错，不发布错位数据。此改动不增加 SLAM，也不宣称完成逐点去畸变。
+
+2026-12-06 服务器日志确认，旧版对全缓冲区取最大时间戳，将 UINT64_MAX 解读成 18446744073.709553 秒，在仿真 0.32 秒时退出并导致桥接 EOF；本地已按该数值补充混合有效/无效点及全无效帧回归。新增 `SCOUT_ERROR` 会在终端直接显示仿真原始异常，避免只看到桥接断连。服务器修改后的 RTX 启动仍待复测。
 
 本地仅验证了合成旋转墙面坐标契约、时间戳/重复缓冲区和无指令控制；Isaac Sim 4.5 RTX 实机运行、转动中墙面对齐及性能验证 **NOT RUN**，需服务器复测。RTX 的坐标开关与时间戳接口参见 [NVIDIA 扫描缓冲区文档](https://docs.isaacsim.omniverse.nvidia.com/5.1.0/py/source/extensions/isaacsim.sensors.rtx/docs/ogn/OgnIsaacCreateRTXLidarScanBuffer.html)（在线可访问的是 5.1 文档，不能代替服务器 4.5 验证）。
 

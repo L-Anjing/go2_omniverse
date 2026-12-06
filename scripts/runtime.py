@@ -32,7 +32,7 @@ def relay(name,pipe,stream):
     last_state=0.
     for line in pipe:
         stream.write(line);stream.flush()
-        selected=line.startswith(('SCOUT_PHYSICS_READY','SCENE_ASSETS_READY','SCENE_PEOPLE_PLACED','BRIDGE_STATUS','BRIDGE_FIRST_MOTION','SCOUT_COMPLETED'))
+        selected=line.startswith(('SCOUT_PHYSICS_READY','SCENE_ASSETS_READY','SCENE_PEOPLE_PLACED','BRIDGE_STATUS','BRIDGE_FIRST_MOTION','SCOUT_ERROR','SCOUT_COMPLETED'))
         if line.startswith('SCOUT_STATE') and time.monotonic()-last_state>=5:
             last_state=time.monotonic()
             try:
@@ -55,7 +55,13 @@ def check():
     for name,p in children:
         if p.poll() is not None:
             if args.mode=='sim' and name=='sim' and p.returncode==0 and '--seconds' in simargs and 'SCOUT_COMPLETED' in (RUNTIME/'sim.log').read_text():raise SystemExit(0)
-            print('\n'.join((RUNTIME/(name+'.log')).read_text().splitlines()[-12:]),flush=True)
+            # Kit may still be closing when the bridge observes EOF. Surface
+            # the physics exception instead of only its downstream disconnect.
+            sim_log=RUNTIME/'sim.log'
+            if sim_log.exists():
+                causes=[line for line in sim_log.read_text().splitlines() if line.startswith('SCOUT_ERROR ')]
+                if causes:print(causes[-1],flush=True)
+            print('\n'.join((RUNTIME/(name+'.log')).read_text().splitlines()[-40:]),flush=True)
             raise RuntimeError(name+' exited '+str(p.returncode)+'; see '+str(RUNTIME/(name+'.log')))
 def monitor_resources():
     with (RUNTIME/'performance.jsonl').open('w') as performance:
