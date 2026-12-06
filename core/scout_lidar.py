@@ -2,12 +2,17 @@
 import numpy as np
 
 
-def world_scan(scan, last_time, sim_time):
-    """Consume transformPoints=True output; timestamps are RTX nanoseconds.
+def world_scan(scan, last_time, sim_time, *, render_time):
+    """Consume transformPoints=True output with its render acquisition time.
 
     Never attach the current body pose to an accumulated, older sensor scan.
     The RTX annotator owns the scan-to-world transform. ROS consumers must
     therefore receive these coordinates in odom (the simulation world).
+
+    Isaac Sim 4.5's optional per-point timestamp buffer is corrupt (NVIDIA
+    fixed it in 5.1). Use IsaacReadTimes.simulationTime from the same render
+    product, which accounts for render latency, as the scan-end timestamp.
+    This is a cloud header time, not a claim of per-point deskew timestamps.
     """
     if not isinstance(scan, dict):
         return None
@@ -20,24 +25,13 @@ def world_scan(scan, last_time, sim_time):
         if raw.ndim != 2 or raw.shape[1] != 3:
             raise ValueError('RTX world scan must contain XYZ points')
         xyz = raw
-    timestamps = np.asarray(scan.get('timestamp', [])).reshape(-1)
-    if not timestamps.size or not np.isfinite(timestamps).all():
-        raise ValueError('RTX scan has no valid acquisition timestamps; outputTimestamp=True is required')
-    if len(timestamps) != len(xyz):
-        raise ValueError(f'RTX XYZ/timestamp counts differ: {len(xyz)} / {len(timestamps)}')
-    if (timestamps < 0).any():
-        raise ValueError('RTX scan contains negative acquisition timestamps')
-    # Isaac 4.5 leaves unfilled scan-buffer entries stamped UINT64_MAX.
-    # These are not measurements. Drop corresponding points before choosing
-    # the acquisition time, including zero-time entries (TF means "latest").
-    valid = (timestamps > 0) & (timestamps < np.iinfo(np.uint64).max)
-    if not valid.any():
-        return None
-    xyz, timestamps = xyz[valid], timestamps[valid]
-    acquired = float(timestamps.max()) / 1e9
+    if render_time is None or not np.isfinite(render_time):
+        raise ValueError('RTX scan has no valid render acquisition time; IsaacReadTimes is required')
+    acquired = float(render_time)
     if acquired > sim_time + 1e-6 or acquired < 0:
         raise ValueError(f'RTX scan timestamp {acquired} is outside simulation clock {sim_time}')
-    if acquired <= last_time:
+    # TF interprets zero as "latest". Repeated reads keep their original time.
+    if acquired == 0 or acquired <= last_time:
         return None
     return dict(data=np.asarray(xyz, dtype=np.float32).copy(),
                 time=acquired, frame_id='odom')

@@ -81,8 +81,12 @@ class ScoutSensors:
         if not ok:raise RuntimeError('RTX LiDAR creation failed')
         self.lidar_product=rep.create.render_product(str(lidar.GetPath()),(1,1))
         self.lidar=rep.AnnotatorRegistry.get_annotator('RtxSensorCpuIsaacCreateRTXLidarScanBuffer',
-            init_params={'transformPoints':True,'outputTimestamp':True})
+            init_params={'transformPoints':True})
         self.lidar.attach([self.lidar_product])
+        # Read the simulation time carried by this render product, rather than
+        # the current physics time or the broken 4.5 per-point timestamp buffer.
+        self.lidar_time=rep.AnnotatorRegistry.get_annotator('IsaacReadTimes')
+        self.lidar_time.attach([self.lidar_product])
         import carb
         carb.settings.get_settings().set('/isaaclab/render/rtx_sensors',True)
 
@@ -125,7 +129,8 @@ class ScoutSensors:
         # LiDAR cadence is independent of the thermal camera frequency. Do not
         # republish a retained scan under a new physics/read-time timestamp.
         if rendered:
-            scan=world_scan(self.lidar.get_data(),self.last_lidar,stamp)
+            scan=world_scan(self.lidar.get_data(),self.last_lidar,stamp,
+                render_time=self.lidar_time.get_data().get('simulationTime'))
             if scan is not None:
                 result['lidar']=scan
                 self.last_lidar=scan['time']

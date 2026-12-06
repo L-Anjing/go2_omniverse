@@ -78,11 +78,11 @@ Fast DDS 使用 `configs/fastdds_udp.xml` 的本机 UDP 配置。默认 `ROS_DOM
 
 普通仿真没有自动启动转圈；只有显式 `--motion-test` 才会生成测试转向，算法的 MOVE/ALIGN、LOOK 仍可发送转向指令。排查时先独立启动仿真，确认 `cmd_received=0`、`applied_v_w=[0,0]` 时是否发生物理偏航，再启动算法并对齐第一条非零指令与算法 EXEC 状态。
 
-RTX 完整扫描缓冲区采用 `transformPoints=True`，由传感器输出世界坐标；桥接端以 `odom` 发布，避免把扫描再次乘以读取时刻的机器人姿态。物理安装坐标系 `base_link→livox_frame` 仍保留，供算法查询射线原点。点云时间使用 `outputTimestamp=True` 返回的最大有效采集时间（纳秒转秒），不再用读取时间替换；旧缓冲区不重复发布，LiDAR 读取也不再依赖热相机采样频率。Isaac 4.5 启动时可能出现 UINT64_MAX 未填充项：过滤其时间戳和对应点，全帧无效则等待下一帧，不终止物理仿真。缺少时间戳字段、XYZ/时间戳数量不匹配仍明确报错，不发布错位数据。此改动不增加 SLAM，也不宣称完成逐点去畸变。
+RTX 完整扫描缓冲区采用 `transformPoints=True`，由传感器输出世界坐标；桥接端以 `odom` 发布，避免把扫描再次乘以读取时刻的机器人姿态。物理安装坐标系 `base_link→livox_frame` 仍保留，供算法查询射线原点。点云头时间取同一 LiDAR render product 的 `IsaacReadTimes.simulationTime`，保留渲染延迟对应的采集时刻，不使用当前物理读取时间；零时间及重复采集时间不发布，LiDAR 读取独立于热相机频率。此时间表示扫描缓冲区的结束帧，不提供逐点去畸变时间。
 
-2026-12-06 服务器日志确认，旧版对全缓冲区取最大时间戳，将 UINT64_MAX 解读成 18446744073.709553 秒，在仿真 0.32 秒时退出并导致桥接 EOF；本地已按该数值补充混合有效/无效点及全无效帧回归。新增 `SCOUT_ERROR` 会在终端直接显示仿真原始异常，避免只看到桥接断连。服务器修改后的 RTX 启动仍待复测。
+Isaac Sim 4.5 的 `outputTimestamp=True` 缓冲区存在已确认的错误，异常值不限于 UINT64_MAX，不能通过过滤单一哨兵值修复。[NVIDIA 确认该问题在 5.1 修复](https://forums.developer.nvidia.com/t/timestamp-rtxsensorcpuisaaccreatertxlidarscanbuffer/342729)。因此 4.5 路径不启用该输出，改用同渲染产品的仿真时钟；缺失、非有限或超出物理时钟的采集时间仍明确报错。回归检查：`python3 scripts/test_scout_lidar.py`。
 
-本地仅验证了合成旋转墙面坐标契约、时间戳/重复缓冲区和无指令控制；Isaac Sim 4.5 RTX 实机运行、转动中墙面对齐及性能验证 **NOT RUN**，需服务器复测。RTX 的坐标开关与时间戳接口参见 [NVIDIA 扫描缓冲区文档](https://docs.isaacsim.omniverse.nvidia.com/5.1.0/py/source/extensions/isaacsim.sensors.rtx/docs/ogn/OgnIsaacCreateRTXLidarScanBuffer.html)（在线可访问的是 5.1 文档，不能代替服务器 4.5 验证）。
+2026-12-06 已在 GPU 0 的 Isaac Sim 4.5 中复现原错误，并用 `scout_mini --scene office --auto-spawn --people 2 --seconds 10` 验证修复后达到 `SENSORS_READY` 和 `SCOUT_COMPLETED`。随后同场景的 ROS 传感器/TF 检查通过（`.runtime/ros_validation.json`），并验证 `/sim/reset` 前后各 10 帧 LiDAR 的有限 XYZ、严格递增采集时间及不超前于 `/clock`（`.runtime/lidar_reset_validation.json`）。本地 ROS 检查脚本的 LiDAR 预期 frame 同步改为接口约定的 `odom`。转动中墙面对齐及性能基准尚未验证。
 
 实际连接测试记录在 `.runtime/connection_validation.json`：算法传感器 readiness 通过、ROSE2 响应成功、初始扫描完成，并有实际 MOVE/LOOK 执行。导航中的动态重规划失败仍按失败保留，连接通过不代表所有探索动作通过。LineFit 位于算法侧的地面/局部表面处理，仿真发布完整原始 XYZ，不复制或替代该算法。
 
