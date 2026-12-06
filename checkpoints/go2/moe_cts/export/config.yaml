@@ -1,0 +1,140 @@
+metadata:
+  format_version: 1
+  exported_at: '2026-11-07T17:28:23+08:00'
+  training_started_at: null
+  task: go2-mixed-moe-cts
+  experiment_name: go2-mixed-moe-cts
+  run_directory: source
+  configured_run_name: null
+checkpoint:
+  file: ../source/moe_cts_lab.pt
+  sha256: 48e2018b18bfbaa36cec5911a9295babbdc1a3748b97e47ce2adde7e4ca86e52
+  iteration: 82500
+training_progress:
+  checkpoint_iteration: 82500
+  completed_learning_iterations: 82501
+  num_environments: null
+  rollout_steps_per_environment: null
+  environment_steps_per_iteration: null
+  estimated_environment_steps: null
+  configured_max_iterations: null
+deployment_model:
+  onnx_file: null
+  torchscript_file: policy.pt
+  single_observation_size: 45
+  actor_observation_size: 450
+  observation_history_length: 10
+  action_size: 12
+  control_dt: 0.02
+  command_kind: command/body/velocity
+  command_elements:
+  - lin_vel_x
+  - lin_vel_y
+  - ang_vel_z
+  command_observation_scale: &id001
+  - 0.5
+  - 1.0
+  - 1.0
+training_summary:
+  seed: null
+  physics_backend: null
+  physics_manager: null
+training_parameters:
+  agent: null
+  environment: null
+deployment:
+  simulation_dt: 0.005
+  control_decimation: 4
+  kps:
+  - 25.0
+  - 25.0
+  - 25.0
+  - 25.0
+  - 25.0
+  - 25.0
+  - 25.0
+  - 25.0
+  - 25.0
+  - 25.0
+  - 25.0
+  - 25.0
+  kds:
+  - 0.5
+  - 0.5
+  - 0.5
+  - 0.5
+  - 0.5
+  - 0.5
+  - 0.5
+  - 0.5
+  - 0.5
+  - 0.5
+  - 0.5
+  - 0.5
+  motor:
+    use_torque_speed_curve: true
+    X1: 13.5
+    X2: 30.0
+    Y1: 20.2
+    Y2: 23.4
+  default_angles:
+  - 0.1
+  - 0.8
+  - -1.5
+  - -0.1
+  - 0.8
+  - -1.5
+  - 0.1
+  - 1.0
+  - -1.5
+  - -0.1
+  - 1.0
+  - -1.5
+  ang_vel_scale: 0.25
+  dof_pos_scale: 1.0
+  dof_vel_scale: 0.05
+  command_scale: *id001
+  action_scale: 0.25
+  action_clip: 100.0
+  num_actions: 12
+  num_obs: 45
+  command_kind: command/body/velocity
+  policy_joint_names:
+  - FL_hip_joint
+  - FL_thigh_joint
+  - FL_calf_joint
+  - FR_hip_joint
+  - FR_thigh_joint
+  - FR_calf_joint
+  - RL_hip_joint
+  - RL_thigh_joint
+  - RL_calf_joint
+  - RR_hip_joint
+  - RR_thigh_joint
+  - RR_calf_joint
+  max_velocity_command:
+  - 3.5
+  - 1.0
+  - 1.5
+  training_velocity_min:
+  - -4.5
+  - -1.0
+  - -3.0
+  training_velocity_max:
+  - 4.2
+  - 1.0
+  - 3.0
+  actuator_delay_steps: 0
+  joint_friction: 0.01
+  armature: 0.0
+provenance:
+  repository: go2_rl_lab
+  commit: 5702ff7704c53e0b92e69876dc8da25153d36a25
+  branch: lab
+  exporter: source/rsl_rl/rsl_rl/moe_cts/exporter.py:export_policy_as_jit
+  deployment_config_sha256: 2debbfa70b38f0188743c8e68e6e600064cace459afc22af4ca4c26c7f2267ca
+  training_snapshots_available: false
+  note: Deployment settings from local lab branch; original training snapshots absent
+    unless noted. Identity observation normalizers (none in checkpoint). Zero delay
+    matches official MuJoCo deploy; training randomizes 0..4 physics steps. Existing
+    Isaac Sim 4.5 Go2 asset retained.

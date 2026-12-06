@@ -1,0 +1,2009 @@
+# Copyright (c) 2024, RoboVerse community
+#
+# Redistribution and use in source and binary forms, with or without
+# modification, are permitted provided that the following conditions are met:
+#
+# 1. Redistributions of source code must retain the above copyright notice, this
+#    list of conditions and the following disclaimer.
+#
+# 2. Redistributions in binary form must reproduce the above copyright notice,
+#    this list of conditions and the following disclaimer in the documentation
+#    and/or other materials provided with the distribution.
+#
+# THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+# AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+# IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+# DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
+# FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+# DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
+# SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
+# CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
+# OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+# OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+
+"""Script to deploy an RSL-RL checkpoint in Isaac Sim."""
+
+from __future__ import annotations
+
+
+"""Launch Isaac Sim Simulator first."""
+import argparse
+import copy
+import json
+import math
+import re
+from pathlib import Path
+from isaaclab.app import AppLauncher
+
+
+from core import cli_args
+from core.semantic_labels import (
+    canonical_semantic_class,
+    direct_door_semantic_class,
+    direct_navigation_semantic_class,
+    direct_railing_semantic_class,
+    infer_semantic_class,
+    is_traversal_surface_class,
+)
+from core.spatial_geometry import (
+    constrain_xy_bounds,
+    filter_points_hidden_below_traversal,
+    find_traversal_entry_spawn_points,
+    has_body_clearance_from_obstacles,
+    is_walkable_triangle,
+)
+import time
+import os
+import signal
+import threading
+
+
+# add argparse arguments
+parser = argparse.ArgumentParser(description="Deploy an RL agent with RSL-RL.")
+parser.add_argument('--robot_type', choices=('go2',), default='go2')
+parser.add_argument('--controller', choices=('lab',), default='lab')
+parser.add_argument('--stereo_rgb', action='store_true', help='Add a right RGB eye; front_cam and SRU depth remain unchanged')
+parser.add_argument('--terrain_speed_limit', action='store_true', help='Enable USD terrain-aware command limits')
+parser.add_argument('--terrain_speed_config', default='configs/terrain_speed.yaml')
+parser.add_argument('--policy_path', type=str, default=None)
+parser.add_argument('--policy_config', type=str, default='checkpoints/go2/moe_cts/export/config.yaml')
+parser.add_argument('--max_velocity_command', type=float, nargs=3, default=None,
+                    metavar=('VX', 'VY', 'WZ'), help='Lab body-frame command limits; default from export config')
+parser.add_argument('--max_steps', type=int, default=0, help='Stop after N simulation control steps (0: unlimited)')
+parser.add_argument('--velocity_log_interval', type=float, default=5.0,
+                    help='Wall-clock seconds between actual body velocity logs (0: disabled)')
+# parser.add_argument("--device", type=str, default="cpu", help="Use CPU pipeline.")
+parser.add_argument(
+    "--disable_fabric",
+    action="store_true",
+    default=False,
+    help="Disable fabric and use USD I/O operations.",
+)
+parser.add_argument(
+    "--num_envs", type=int, default=1, help="Number of environments to simulate."
+)
+parser.add_argument(
+    "--task",
+    type=str,
+    default="Isaac-Velocity-Rough-Unitree-Go2-v0",
+    help="Name of the task.",
+)
+parser.add_argument(
+    "--seed", type=int, default=None, help="Seed used for the environment"
+)
+parser.add_argument(
+    "--custom_env", type=str, default="", help="Setup the environment"
+)
+parser.add_argument(
+    "--robot_amount", type=int, default=1, help="Setup the robot amount"
+)
+parser.add_argument(
+    "--cmd_source",
+    type=str,
+    choices=("keyboard", "ros2"),
+    default="keyboard",
+    help=(
+        "Select who writes high-level base commands: "
+        "'keyboard' for manual teleop, 'ros2' for /robot{N}/cmd_vel subscribers."
+    ),
+)
+# append RSL-RL cli arguments
+cli_args.add_rsl_rl_args(parser)
+
+
+# append AppLauncher cli args
+AppLauncher.add_app_launcher_args(parser)
+args_cli = parser.parse_args()
+if args_cli.stereo_rgb:
+    os.environ['STEREO_RGB'] = '1'
+if not math.isfinite(args_cli.velocity_log_interval) or args_cli.velocity_log_interval < 0:
+    parser.error('--velocity_log_interval must be finite and nonnegative')
+args_cli.robot = args_cli.robot_type
+args_cli.policy_path = args_cli.policy_path or (
+    'checkpoints/b2w/locomotion/policy_b2w_new_2.pt' if args_cli.robot_type == 'b2w'
+    else 'checkpoints/go2/moe_cts/export/policy.pt'
+)
+os.environ['SIM_ROBOT_TYPE'] = args_cli.robot_type
+os.environ['SIM_COMMAND_SOURCE'] = args_cli.cmd_source
+if args_cli.robot_type == 'b2w' and args_cli.terrain_speed_limit:
+    parser.error('The Go2 terrain speed limiter is not calibrated for B2W')
+if args_cli.robot_type == 'b2w' and args_cli.custom_env != 'hospital':
+    parser.error('B2W currently supports the shared Hospital scene')
+
+
+# launch omniverse app
+app_launcher = AppLauncher(args_cli)
+simulation_app = app_launcher.app
+
+
+import omni
+
+
+ext_manager = omni.kit.app.get_app().get_extension_manager()
+ext_manager.set_extension_enabled_immediate("isaacsim.ros2.bridge", True)
+
+# FOR VR SUPPORT
+# ext_manager.set_extension_enabled_immediate("omni.kit.xr.core", True)
+# ext_manager.set_extension_enabled_immediate("omni.kit.xr.system.steamvr", True)
+# ext_manager.set_extension_enabled_immediate("omni.kit.xr.system.simulatedxr", True)
+# ext_manager.set_extension_enabled_immediate("omni.kit.xr.system.openxr", True)
+# ext_manager.set_extension_enabled_immediate("omni.kit.xr.telemetry", True)
+# ext_manager.set_extension_enabled_immediate("omni.kit.xr.profile.vr", True)
+
+
+"""Rest everything follows."""
+import gymnasium as gym
+import torch
+import carb
+
+
+from isaaclab_rl.rsl_rl import (
+    RslRlVecEnvWrapper,
+)
+import isaaclab.sim as sim_utils
+import isaaclab.terrains as terrain_gen
+import omni.appwindow
+from isaaclab.terrains import TerrainGeneratorCfg, TerrainImporterCfg
+import rclpy
+from core.ros2 import (
+    RobotBaseNode,
+    add_camera,
+    add_rtx_lidar,
+    pub_robo_data_ros2
+)
+from geometry_msgs.msg import Twist
+from std_srvs.srv import Trigger
+
+
+from configs.custom_rl_env import (
+    GO2_MODEL_JOINT_NAMES,
+)
+import configs.custom_rl_env as custom_rl_env
+
+from isaaclab.assets import Articulation, AssetBaseCfg
+from isaaclab.envs import mdp
+from isaaclab.managers import SceneEntityCfg
+from isaaclab.utils import math as math_utils
+from omni.physx import get_physx_scene_query_interface
+from pxr import Semantics, Usd, UsdGeom
+from core import hospital_scene
+from core.robot_profiles import robot_namespace
+
+
+from core.omnigraph import create_front_cam_omnigraph
+
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+_CUSTOM_SCENE_BOUNDS: tuple[float, float, float, float] | None = None
+_CUSTOM_FLOOR_BOUNDS: list[tuple[float, float, float, float, float]] = []
+_CUSTOM_OBSTACLE_BOUNDS: list[
+    tuple[float, float, float, float, float, float]
+] = []
+_CUSTOM_TRAVERSAL_TRIANGLES: list[
+    tuple[tuple[float, float, float], tuple[float, float, float], tuple[float, float, float]]
+] = []
+_VALID_SPAWN_POINTS: list[tuple[float, float, float]] | None = None
+_VALID_TRAVERSAL_POINTS: list[tuple[float, float, float]] = []
+_INITIAL_SPAWN_POINTS: list[tuple[float, float, float]] = []
+_INITIAL_SPAWN_HEADINGS: list[float] = []
+_SPATIAL_MAP_METADATA: dict[str, object] = {}
+_CUSTOM_SCENE_PRIM_PATH = ""
+_EPISODE_RESET_REQUESTED = threading.Event()
+_EPISODE_RESET_COMPLETED = threading.Event()
+_EPISODE_RESET_STARTED = threading.Event()
+_EPISODE_RESET_LOCK = threading.Lock()
+_EPISODE_RESET_ERROR = ""
+
+
+_direct_semantic_class = hospital_scene._direct_semantic_class
+
+_spatial_semantic_class = hospital_scene._spatial_semantic_class
+
+def _spatial_float_env(name: str, default: float) -> float:
+    try:
+        return float(os.environ.get(name, default))
+    except (TypeError, ValueError):
+        return default
+
+
+def _record_custom_scene_bounds(stage, prim_path: str) -> None:
+    """Cache the loaded scene bounds and its walkable floor mesh bounds."""
+    global _CUSTOM_SCENE_BOUNDS, _CUSTOM_FLOOR_BOUNDS, _CUSTOM_OBSTACLE_BOUNDS
+    global _CUSTOM_TRAVERSAL_TRIANGLES
+    global _CUSTOM_SCENE_PRIM_PATH, _VALID_SPAWN_POINTS
+    prim = stage.GetPrimAtPath(prim_path)
+    if not prim or not prim.IsValid():
+        print(f"[WARN] Cannot compute spatial bounds: invalid prim {prim_path}")
+        return
+    purposes = [UsdGeom.Tokens.default_, UsdGeom.Tokens.render, UsdGeom.Tokens.proxy]
+    cache = UsdGeom.BBoxCache(Usd.TimeCode.Default(), purposes, useExtentsHint=True)
+    aligned = cache.ComputeWorldBound(prim).ComputeAlignedRange()
+    minimum, maximum = aligned.GetMin(), aligned.GetMax()
+    scene_bounds = tuple(
+        float(value) for value in (minimum[0], maximum[0], minimum[1], maximum[1])
+    )
+    floor_bounds: list[tuple[float, float, float, float, float]] = []
+    obstacle_bounds: list[tuple[float, float, float, float, float, float]] = []
+    traversal_triangles: list[
+        tuple[
+            tuple[float, float, float],
+            tuple[float, float, float],
+            tuple[float, float, float],
+        ]
+    ] = []
+    ignored_names = ("collisionplane", "worldgrid", "groundplane")
+    xform_cache = UsdGeom.XformCache(Usd.TimeCode.Default())
+    for descendant in Usd.PrimRange(prim, Usd.TraverseInstanceProxies()):
+        if not descendant.IsActive() or not descendant.IsA(UsdGeom.Mesh):
+            continue
+        path = str(descendant.GetPath())
+        lowered = path.lower()
+        mesh_range = cache.ComputeWorldBound(descendant).ComputeAlignedRange()
+        mesh_min, mesh_max = mesh_range.GetMin(), mesh_range.GetMax()
+        semantic_class = _spatial_semantic_class(
+            descendant, os.environ.get("DATA_COLLECTION_PROFILE", args_cli.custom_env)
+        )
+        if semantic_class not in {"floor", "ramp", "stairs", "pit"}:
+            obstacle = tuple(
+                float(value)
+                for value in (
+                    mesh_min[0],
+                    mesh_max[0],
+                    mesh_min[1],
+                    mesh_max[1],
+                    mesh_min[2],
+                    mesh_max[2],
+                )
+            )
+            if (
+                all(torch.isfinite(torch.tensor(obstacle)).tolist())
+                and obstacle[1] - obstacle[0] > 0.03
+                and obstacle[3] - obstacle[2] > 0.03
+                and obstacle[5] - obstacle[4] > 0.03
+            ):
+                obstacle_bounds.append(obstacle)
+        if semantic_class != "floor":
+            continue
+        if any(name in lowered for name in ignored_names):
+            continue
+        values = tuple(
+            float(value)
+            for value in (
+                mesh_min[0],
+                mesh_max[0],
+                mesh_min[1],
+                mesh_max[1],
+                mesh_max[2],
+            )
+        )
+        if not all(torch.isfinite(torch.tensor(values)).tolist()):
+            continue
+        if values[1] - values[0] < 0.25 or values[3] - values[2] < 0.25:
+            continue
+        floor_bounds.append(values)
+
+    for descendant in Usd.PrimRange(prim, Usd.TraverseInstanceProxies()):
+        if not descendant.IsActive() or not descendant.IsA(UsdGeom.Mesh):
+            continue
+        semantic_class = _spatial_semantic_class(
+            descendant,
+            os.environ.get("DATA_COLLECTION_PROFILE", args_cli.custom_env),
+        )
+        if not is_traversal_surface_class(semantic_class):
+            continue
+        mesh = UsdGeom.Mesh(descendant)
+        orientation_sign = (
+            -1.0
+            if mesh.GetOrientationAttr().Get() == UsdGeom.Tokens.leftHanded
+            else 1.0
+        )
+        local_points = mesh.GetPointsAttr().Get() or []
+        counts = mesh.GetFaceVertexCountsAttr().Get() or []
+        indices = mesh.GetFaceVertexIndicesAttr().Get() or []
+        if not local_points or not counts or not indices:
+            continue
+        transform = xform_cache.GetLocalToWorldTransform(descendant)
+        world_points = [transform.Transform(point) for point in local_points]
+        offset = 0
+        for count in counts:
+            count = int(count)
+            face = [world_points[int(index)] for index in indices[offset : offset + count]]
+            offset += count
+            if len(face) < 3:
+                continue
+            for corner in range(1, len(face) - 1):
+                vertices = (face[0], face[corner], face[corner + 1])
+                ax, ay, az = (float(value) for value in vertices[0])
+                bx, by, bz = (float(value) for value in vertices[1])
+                cx, cy, cz = (float(value) for value in vertices[2])
+                triangle = ((ax, ay, az), (bx, by, bz), (cx, cy, cz))
+                if not is_walkable_triangle(
+                    triangle, orientation_sign=orientation_sign
+                ):
+                    continue
+                traversal_triangles.append(triangle)
+
+    if floor_bounds:
+        bounds = (
+            min(item[0] for item in floor_bounds),
+            max(item[1] for item in floor_bounds),
+            min(item[2] for item in floor_bounds),
+            max(item[3] for item in floor_bounds),
+        )
+    else:
+        bounds = scene_bounds
+    if not all(torch.isfinite(torch.tensor(bounds)).tolist()):
+        print(f"[WARN] Ignoring non-finite scene bounds for {prim_path}: {bounds}")
+        return
+    _CUSTOM_SCENE_BOUNDS = bounds
+    _CUSTOM_FLOOR_BOUNDS = floor_bounds
+    _CUSTOM_OBSTACLE_BOUNDS = obstacle_bounds
+    _CUSTOM_TRAVERSAL_TRIANGLES = traversal_triangles
+    _CUSTOM_SCENE_PRIM_PATH = prim_path.rstrip("/")
+    _VALID_SPAWN_POINTS = None
+    print(
+        f"[INFO] Dynamic scene XY bounds {prim_path}: {bounds} "
+        f"({len(floor_bounds)} floor meshes, "
+        f"{len(obstacle_bounds)} obstacle meshes, "
+        f"{len(traversal_triangles)} traversal triangles)"
+    )
+    for floor in floor_bounds[:12]:
+        print(f"[INFO] Walkable floor bounds: {floor}")
+    if not floor_bounds:
+        print("[WARN] No named floor meshes found; falling back to scene bounds and raycasts")
+
+
+def _scene_floor_height(x: float, y: float) -> float | None:
+    """Return a horizontal floor hit belonging to the custom scene."""
+    if not _CUSTOM_SCENE_PRIM_PATH:
+        return None
+    z_min = _spatial_float_env("SPATIAL_FLOOR_Z_MIN", -0.25)
+    z_max = _spatial_float_env("SPATIAL_FLOOR_Z_MAX", 0.50)
+    hits: list[float] = []
+
+    def report(hit) -> bool:
+        collision = str(getattr(hit, "collision", ""))
+        position = getattr(hit, "position", None)
+        normal = getattr(hit, "normal", None)
+        if (
+            collision.startswith(_CUSTOM_SCENE_PRIM_PATH + "/")
+            and position is not None
+            and normal is not None
+            and float(normal.z) > 0.65
+            and z_min <= float(position.z) <= z_max
+        ):
+            hits.append(float(position.z))
+        return True
+
+    query = get_physx_scene_query_interface()
+    origin_z = z_max + 3.0
+    query.raycast_all(
+        carb.Float3(x, y, origin_z),
+        carb.Float3(0.0, 0.0, -1.0),
+        origin_z - z_min + 1.0,
+        report,
+    )
+    if hits:
+        return max(hits)
+    containing = [
+        bounds
+        for bounds in _CUSTOM_FLOOR_BOUNDS
+        if bounds[0] <= x <= bounds[1]
+        and bounds[2] <= y <= bounds[3]
+        and z_min <= bounds[4] <= z_max
+    ]
+    if not containing:
+        return None
+
+    # Some Isaac environment USDs contain several vertically stacked display
+    # sets. Select the uppermost full-coverage floor, not narrow wall tops and
+    # not an inactive lower set. This also handles a world-space USD offset
+    # when the configured floor range is expressed in asset-local coordinates.
+    areas = [
+        max(bounds[1] - bounds[0], 0.0) * max(bounds[3] - bounds[2], 0.0)
+        for bounds in _CUSTOM_FLOOR_BOUNDS
+    ]
+    dominant_area = max(areas, default=0.0)
+    dominant_heights = [
+        bounds[4]
+        for bounds, area in zip(_CUSTOM_FLOOR_BOUNDS, areas)
+        if dominant_area > 0.0 and area >= 0.80 * dominant_area
+    ]
+    reference_z = max(dominant_heights) if dominant_heights else min(item[4] for item in containing)
+    return min(containing, key=lambda item: abs(item[4] - reference_z))[4]
+
+
+def _spawn_clearance_is_free(x: float, y: float, floor_z: float) -> bool:
+    """Check a Go2-sized box above the floor for scene collisions."""
+    blocked = False
+
+    def report(hit) -> bool:
+        nonlocal blocked
+        path = str(getattr(hit, "rigid_body", "") or getattr(hit, "collision", ""))
+        if path.startswith(_CUSTOM_SCENE_PRIM_PATH + "/"):
+            blocked = True
+            return False
+        return True
+
+    query = get_physx_scene_query_interface()
+    half_x = _spatial_float_env("SPATIAL_CLEARANCE_X", 0.42)
+    half_y = _spatial_float_env("SPATIAL_CLEARANCE_Y", 0.28)
+    half_z = _spatial_float_env("SPATIAL_CLEARANCE_Z", 0.28)
+    body_min_z = floor_z + 0.08
+    body_max_z = floor_z + 2.0 * half_z + 0.08
+    if any(
+        x + half_x >= bound[0]
+        and x - half_x <= bound[1]
+        and y + half_y >= bound[2]
+        and y - half_y <= bound[3]
+        and body_max_z >= bound[4]
+        and body_min_z <= bound[5]
+        for bound in _CUSTOM_OBSTACLE_BOUNDS
+    ):
+        return False
+    query.overlap_box(
+        carb.Float3(half_x, half_y, half_z),
+        carb.Float3(x, y, floor_z + half_z + 0.08),
+        carb.Float4(0.0, 0.0, 0.0, 1.0),
+        report,
+        False,
+    )
+    return not blocked
+
+
+def _write_spatial_map(
+    points: list[tuple[float, float, float]],
+    traversal_points: list[tuple[float, float, float]],
+    grid_resolution: float,
+) -> None:
+    path_value = os.environ.get("SPATIAL_BOUNDS_FILE", "").strip()
+    if not path_value or _CUSTOM_SCENE_BOUNDS is None:
+        return
+    path = Path(path_value)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    document = {
+        "spatial_semantics_version": 3,
+        "profile": os.environ.get("DATA_COLLECTION_PROFILE", args_cli.custom_env),
+        "scene_prim_path": _CUSTOM_SCENE_PRIM_PATH,
+        "xy_bounds": list(_CUSTOM_SCENE_BOUNDS),
+        "valid_points": [list(point) for point in points],
+        "traversal_points": [list(point) for point in traversal_points],
+        "grid_resolution": grid_resolution,
+        "traversal_grid_resolution": _spatial_float_env(
+            "SPATIAL_TRAVERSAL_GRID_RESOLUTION", 0.30
+        ),
+        "elevation_range": (
+            [
+                min(point[2] for point in points + traversal_points),
+                max(point[2] for point in points + traversal_points),
+            ]
+            if points or traversal_points
+            else []
+        ),
+        **_SPATIAL_MAP_METADATA,
+    }
+    temporary = path.with_suffix(path.suffix + ".tmp")
+    temporary.write_text(json.dumps(document, indent=2), encoding="utf-8")
+    os.replace(temporary, path)
+    elevation = document["elevation_range"]
+    print(
+        f"[INFO] Spatial map written: {path} ({len(points)} spawn points, "
+        f"{len(traversal_points)} traversal points, "
+        f"elevation={elevation})"
+    )
+
+
+def _triangle_height_at_xy(
+    triangle: tuple[
+        tuple[float, float, float],
+        tuple[float, float, float],
+        tuple[float, float, float],
+    ],
+    x: float,
+    y: float,
+) -> float | None:
+    a, b, c = triangle
+    denominator = (b[1] - c[1]) * (a[0] - c[0]) + (c[0] - b[0]) * (a[1] - c[1])
+    if abs(denominator) < 1e-8:
+        return None
+    wa = ((b[1] - c[1]) * (x - c[0]) + (c[0] - b[0]) * (y - c[1])) / denominator
+    wb = ((c[1] - a[1]) * (x - c[0]) + (a[0] - c[0]) * (y - c[1])) / denominator
+    wc = 1.0 - wa - wb
+    if min(wa, wb, wc) < -1e-5:
+        return None
+    return wa * a[2] + wb * b[2] + wc * c[2]
+
+
+def _build_traversal_points() -> list[tuple[float, float, float]]:
+    if not _CUSTOM_TRAVERSAL_TRIANGLES:
+        return []
+    resolution = max(_spatial_float_env("SPATIAL_TRAVERSAL_GRID_RESOLUTION", 0.30), 0.15)
+    z_min = _spatial_float_env("SPATIAL_FLOOR_Z_MIN", -1.0)
+    z_max = _spatial_float_env("SPATIAL_FLOOR_Z_MAX", 4.5)
+    traversal_clearance = _spatial_float_env(
+        "SPATIAL_TRAVERSAL_CLEARANCE", 0.32
+    )
+    points: dict[tuple[int, int, int], tuple[float, float, float]] = {}
+    for triangle in _CUSTOM_TRAVERSAL_TRIANGLES:
+        x_min = min(vertex[0] for vertex in triangle)
+        x_max = max(vertex[0] for vertex in triangle)
+        y_min = min(vertex[1] for vertex in triangle)
+        y_max = max(vertex[1] for vertex in triangle)
+        x = x_min
+        while x <= x_max + 1e-6:
+            y = y_min
+            while y <= y_max + 1e-6:
+                z = _triangle_height_at_xy(triangle, x, y)
+                point = (x, y, z) if z is not None else None
+                if (
+                    point is not None
+                    and z_min <= z <= z_max
+                    and has_body_clearance_from_obstacles(
+                        point,
+                        _CUSTOM_OBSTACLE_BOUNDS,
+                        horizontal_clearance_m=traversal_clearance,
+                    )
+                ):
+                    key = (round(x / resolution), round(y / resolution), round(z / 0.05))
+                    points[key] = point
+                y += resolution
+            x += resolution
+        centroid = tuple(sum(vertex[axis] for vertex in triangle) / 3.0 for axis in range(3))
+        if (
+            z_min <= centroid[2] <= z_max
+            and has_body_clearance_from_obstacles(
+                centroid,
+                _CUSTOM_OBSTACLE_BOUNDS,
+                horizontal_clearance_m=traversal_clearance,
+            )
+        ):
+            key = (
+                round(centroid[0] / resolution),
+                round(centroid[1] / resolution),
+                round(centroid[2] / 0.05),
+            )
+            points[key] = centroid
+    return list(points.values())
+
+
+def _build_valid_spawn_points() -> list[tuple[float, float, float]]:
+    global _VALID_SPAWN_POINTS, _VALID_TRAVERSAL_POINTS
+    global _CUSTOM_SCENE_BOUNDS, _SPATIAL_MAP_METADATA
+    if _VALID_SPAWN_POINTS is not None:
+        return _VALID_SPAWN_POINTS
+    if _CUSTOM_SCENE_BOUNDS is None:
+        return []
+    margin = _spatial_float_env("SPATIAL_BOUNDS_MARGIN", 0.75)
+    resolution = max(_spatial_float_env("SPATIAL_GRID_RESOLUTION", 0.75), 0.25)
+    # Explicit fixed spawns are already collision-checked below and may
+    # intentionally sit outside the profile's generic random-start box (for
+    # example, the audited hospital stair landing). Keep the full navigation
+    # map for those profiles so the fixed points remain connected to routes.
+    has_fixed_spawns = bool(
+        os.environ.get("SPATIAL_FIXED_SPAWN_POINTS", "").strip()
+    )
+    try:
+        x_min, x_max, y_min, y_max = constrain_xy_bounds(
+            _CUSTOM_SCENE_BOUNDS,
+            margin=margin,
+            x_range=(
+                None
+                if has_fixed_spawns
+                else _parse_range_env("RANDOM_START_X_RANGE")
+            ),
+            y_range=(
+                None
+                if has_fixed_spawns
+                else _parse_range_env("RANDOM_START_Y_RANGE")
+            ),
+        )
+    except ValueError as exc:
+        raise RuntimeError(str(exc)) from exc
+    _SPATIAL_MAP_METADATA["configured_start_xy_bounds"] = [
+        x_min,
+        x_max,
+        y_min,
+        y_max,
+    ]
+    max_candidates = 2500
+    nx = max(int((x_max - x_min) / resolution) + 1, 1)
+    ny = max(int((y_max - y_min) / resolution) + 1, 1)
+    if nx * ny > max_candidates:
+        resolution *= (nx * ny / max_candidates) ** 0.5
+    points: list[tuple[float, float, float]] = []
+    sampling_mode = "collision_checked"
+    candidate_count = 0
+    floor_supported_count = 0
+    clearance_rejected_count = 0
+    x = x_min
+    while x <= x_max + 1e-6:
+        y = y_min
+        while y <= y_max + 1e-6:
+            candidate_count += 1
+            floor_z = _scene_floor_height(x, y)
+            if floor_z is not None:
+                floor_supported_count += 1
+                if _spawn_clearance_is_free(x, y, floor_z):
+                    points.append((x, y, floor_z))
+                else:
+                    clearance_rejected_count += 1
+            y += resolution
+        x += resolution
+    traversal_points = _build_traversal_points()
+    under_traversal_rejected_count = 0
+    under_traversal_radius = _spatial_float_env(
+        "SPATIAL_UNDER_TRAVERSAL_EXCLUSION_RADIUS", 0.0
+    )
+    if under_traversal_radius > 0.0 and points and traversal_points:
+        points, under_traversal_rejected_count = (
+            filter_points_hidden_below_traversal(
+                points,
+                traversal_points,
+                exclusion_radius_m=under_traversal_radius,
+            )
+        )
+        print(
+            "[INFO] Under-traversal floor filter: removed "
+            f"{under_traversal_rejected_count} hidden floor points "
+            f"(radius={under_traversal_radius:.2f}m)"
+        )
+    fallback_z_raw = os.environ.get("SPATIAL_FALLBACK_FLOOR_Z", "").strip()
+    if len(points) < 16 and fallback_z_raw:
+        if points:
+            print(
+                f"[WARN] Only {len(points)} dynamically extracted spawn points; "
+                "replacing them with the configured fallback grid"
+            )
+        points = []
+        fallback_z = float(fallback_z_raw)
+        fallback_x = _parse_range_env("RANDOM_START_X_RANGE")
+        fallback_y = _parse_range_env("RANDOM_START_Y_RANGE")
+        fallback_mode = os.environ.get(
+            "SPATIAL_FALLBACK_MODE", "collision_checked"
+        ).strip().lower()
+        sampling_mode = f"fallback_{fallback_mode}"
+        fallback_resolution = max(
+            _spatial_float_env("SPATIAL_GRID_RESOLUTION", 0.75), 0.25
+        )
+        if fallback_x and fallback_y:
+            x = fallback_x[0] + margin
+            while x <= fallback_x[1] - margin + 1e-6:
+                y = fallback_y[0] + margin
+                while y <= fallback_y[1] - margin + 1e-6:
+                    if (
+                        fallback_mode == "static_range"
+                        or _spawn_clearance_is_free(x, y, fallback_z)
+                    ):
+                        points.append((x, y, fallback_z))
+                    y += fallback_resolution
+                x += fallback_resolution
+            resolution = fallback_resolution
+            if points:
+                _CUSTOM_SCENE_BOUNDS = (
+                    fallback_x[0], fallback_x[1], fallback_y[0], fallback_y[1]
+                )
+                print(
+                    f"[INFO] Static-floor fallback ({fallback_mode}): "
+                    f"z={fallback_z:.2f}, points={len(points)}"
+                )
+    if not points and traversal_points:
+        minimum_z = min(point[2] for point in traversal_points)
+        points = [point for point in traversal_points if point[2] <= minimum_z + 0.08]
+        print(
+            f"[INFO] Using {len(points)} lowest traversal-surface points "
+            "as spawn candidates"
+        )
+    pre_component_count = len(points)
+    component_count = 0
+    if points:
+        keyed = {
+            (round(point[0] / resolution), round(point[1] / resolution)): point
+            for point in points
+        }
+        remaining = set(keyed)
+        components: list[list[tuple[float, float, float]]] = []
+        while remaining:
+            start = remaining.pop()
+            queue = [start]
+            component = [keyed[start]]
+            while queue:
+                cell = queue.pop()
+                current = keyed[cell]
+                for neighbor in (
+                    (cell[0] - 1, cell[1]),
+                    (cell[0] + 1, cell[1]),
+                    (cell[0], cell[1] - 1),
+                    (cell[0], cell[1] + 1),
+                ):
+                    if (
+                        neighbor in remaining
+                        and abs(keyed[neighbor][2] - current[2]) <= 0.30
+                    ):
+                        remaining.remove(neighbor)
+                        queue.append(neighbor)
+                        component.append(keyed[neighbor])
+            components.append(component)
+        component_count = len(components)
+        points = max(components, key=len)
+        if len(points) < pre_component_count:
+            print(
+                f"[INFO] Spatial connectivity filter: kept {len(points)}/"
+                f"{pre_component_count} points from {component_count} components"
+            )
+    _VALID_SPAWN_POINTS = points
+    _VALID_TRAVERSAL_POINTS = traversal_points
+    _SPATIAL_MAP_METADATA.update(
+        {
+            "sampling_mode": sampling_mode,
+            "candidate_count": candidate_count,
+            "floor_supported_count": floor_supported_count,
+            "clearance_rejected_count": clearance_rejected_count,
+            "under_traversal_rejected_count": under_traversal_rejected_count,
+            "valid_candidate_fraction": (
+                len(points) / candidate_count if candidate_count else 0.0
+            ),
+            "pre_component_valid_count": pre_component_count,
+            "component_count": component_count,
+            "dropped_disconnected_count": pre_component_count - len(points),
+        }
+    )
+    _write_spatial_map(points, traversal_points, resolution)
+    print(f"[INFO] Obstacle-aware spatial sampling: {len(points)} valid points")
+    return points
+
+
+def _traversal_entry_spawn_points(
+    spawn_points: list[tuple[float, float, float]],
+) -> list[tuple[float, float, float]]:
+    traversal_resolution = _spatial_float_env(
+        "SPATIAL_TRAVERSAL_GRID_RESOLUTION", 0.25
+    )
+    result = find_traversal_entry_spawn_points(
+        spawn_points,
+        _VALID_TRAVERSAL_POINTS,
+        neighbor_radius_m=max(0.35, 1.8 * traversal_resolution),
+        min_component_elevation_m=_spatial_float_env(
+            "SPATIAL_TRAVERSAL_ENTRY_MIN_ELEVATION", 0.80
+        ),
+        min_entry_xy_distance_m=_spatial_float_env(
+            "SPATIAL_TRAVERSAL_ENTRY_MIN_DISTANCE", 0.0
+        ),
+    )
+    maximum_fraction = _spatial_float_env(
+        "SPATIAL_MAX_TRAVERSAL_ENTRY_FRACTION", 1.0
+    )
+    fraction = len(result) / max(len(spawn_points), 1)
+    if fraction > maximum_fraction:
+        raise RuntimeError(
+            "Traversal-entry extraction is over-broad: "
+            f"{len(result)}/{len(spawn_points)} points ({fraction:.1%}) exceed "
+            f"the configured {maximum_fraction:.1%}. Check traversal semantics."
+        )
+    if _SPATIAL_MAP_METADATA.get("traversal_entry_count") != len(result):
+        _SPATIAL_MAP_METADATA.update(
+            {
+                "traversal_entry_count": len(result),
+                "traversal_entry_fraction": fraction,
+                "spawn_points": [list(point) for point in result],
+            }
+        )
+        _write_spatial_map(
+            list(_VALID_SPAWN_POINTS or spawn_points),
+            list(_VALID_TRAVERSAL_POINTS),
+            max(_spatial_float_env("SPATIAL_GRID_RESOLUTION", 0.75), 0.25),
+        )
+    print(f"[INFO] Traversal-entry spawn candidates: {len(result)}")
+    return result
+
+
+def _reset_root_state_spatially_valid(
+    env,
+    env_ids: torch.Tensor,
+    pose_range: dict[str, tuple[float, float]],
+    velocity_range: dict[str, tuple[float, float]],
+    asset_cfg: SceneEntityCfg = SceneEntityCfg("robot"),
+):
+    """Reset robot roots on scene floor points with body clearance."""
+    points = _build_valid_spawn_points()
+    if not points:
+        raise RuntimeError(
+            "Dynamic spatial sampling is enabled but no collision-free spawn points "
+            "were found. Fix the profile floor range or configure fallback_floor_z."
+        )
+    spawn_headings: list[float] | None = None
+    fixed_spawn_json = os.environ.get("SPATIAL_FIXED_SPAWN_POINTS", "").strip()
+    fixed_heading_json = os.environ.get("SPATIAL_FIXED_SPAWN_HEADINGS", "").strip()
+    if fixed_spawn_json:
+        fixed_points = [
+            tuple(float(value) for value in point)
+            for point in json.loads(fixed_spawn_json)
+        ]
+        fixed_headings = [float(value) for value in json.loads(fixed_heading_json)]
+        if not fixed_points or len(fixed_points) != len(fixed_headings):
+            raise RuntimeError("Fixed spatial spawns and headings must be non-empty and aligned")
+        invalid = [
+            point for point in fixed_points
+            if not _spawn_clearance_is_free(point[0], point[1], point[2])
+        ]
+        if invalid:
+            raise RuntimeError(f"Fixed spatial spawn points lack body clearance: {invalid}")
+        points = fixed_points
+        spawn_headings = fixed_headings
+        _SPATIAL_MAP_METADATA.update(
+            {
+                "spawn_mode": "fixed_verified",
+                "spawn_points": [list(point) for point in points],
+                "spawn_headings": spawn_headings,
+                "traversal_entry_count": len(points),
+                "traversal_entry_fraction": len(points) / max(len(_VALID_SPAWN_POINTS or []), 1),
+            }
+        )
+        _write_spatial_map(
+            list(_VALID_SPAWN_POINTS or points),
+            list(_VALID_TRAVERSAL_POINTS),
+            max(_spatial_float_env("SPATIAL_GRID_RESOLUTION", 0.75), 0.25),
+        )
+        print(f"[INFO] Using {len(points)} fixed traversal-entry spawn candidates")
+    elif _INITIAL_SPAWN_POINTS:
+        points = _INITIAL_SPAWN_POINTS
+        if len(_INITIAL_SPAWN_HEADINGS) == len(points):
+            spawn_headings = _INITIAL_SPAWN_HEADINGS
+        print(f"[INFO] Using {len(points)} structure-aware initial spawn candidates")
+    elif os.environ.get("SPATIAL_SPAWN_MODE", "").lower() == "traversal_entry":
+        traversal_entries = _traversal_entry_spawn_points(points)
+        if traversal_entries:
+            points = traversal_entries
+        else:
+            print("[WARN] No traversal entry points found; using all spawn points")
+    asset = env.scene[asset_cfg.name]
+    root_states = asset.data.default_root_state[env_ids].clone()
+    point_tensor = torch.tensor(points, device=asset.device, dtype=root_states.dtype)
+    point_ids = torch.randint(0, len(points), (len(env_ids),), device=asset.device)
+    selected = point_tensor[point_ids]
+    positions = root_states[:, 0:3]
+    positions[:, 0:2] = selected[:, 0:2]
+    positions[:, 2] = selected[:, 2] + root_states[:, 2]
+
+    if spawn_headings is not None:
+        heading_tensor = torch.tensor(
+            spawn_headings, device=asset.device, dtype=root_states.dtype
+        )
+        yaw = heading_tensor[point_ids]
+        jitter = _spatial_float_env(
+            "SPATIAL_FIXED_SPAWN_YAW_JITTER",
+            _spatial_float_env("PROCEDURAL_SPAWN_YAW_JITTER", 0.30),
+        )
+        yaw += torch.empty(len(env_ids), device=asset.device).uniform_(-jitter, jitter)
+    else:
+        yaw_range = pose_range.get("yaw", (-3.14, 3.14))
+        yaw = torch.empty(len(env_ids), device=asset.device).uniform_(*yaw_range)
+    zeros = torch.zeros_like(yaw)
+    orientation_delta = math_utils.quat_from_euler_xyz(zeros, zeros, yaw)
+    orientations = math_utils.quat_mul(root_states[:, 3:7], orientation_delta)
+
+    velocity_keys = ["x", "y", "z", "roll", "pitch", "yaw"]
+    velocity_ranges = torch.tensor(
+        [velocity_range.get(key, (0.0, 0.0)) for key in velocity_keys],
+        device=asset.device,
+        dtype=root_states.dtype,
+    )
+    velocities = root_states[:, 7:13] + math_utils.sample_uniform(
+        velocity_ranges[:, 0], velocity_ranges[:, 1], (len(env_ids), 6), device=asset.device
+    )
+    asset.write_root_pose_to_sim(
+        torch.cat([positions, orientations], dim=-1), env_ids=env_ids
+    )
+    asset.write_root_velocity_to_sim(velocities, env_ids=env_ids)
+
+
+def _default_go2_deploy_experiment_name() -> str:
+    return "unitree_go2_fullscene_moe_cts"
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+# Keyboard teleop speed settings (m/s for linear, rad/s for angular).
+# These defaults are safe for general Go2 PPO play. 45D stair checkpoints are
+# narrowed at runtime to match their actual training command envelope.
+CMD_LIN_VEL = 1.5   # forward / backward / strafe speed  [m/s]
+CMD_ANG_VEL = 1.5   # yaw rotation speed                 [rad/s]
+CMD_SIDE_VEL = None  # Lab uses a separate lateral limit.
+
+
+def _base_command_tensor(num_envs: int, device: torch.device | str) -> torch.Tensor:
+    cmds = torch.zeros(num_envs, 3, device=device)
+    for i in range(num_envs):
+        value = custom_rl_env.base_command.get(str(i))
+        if value is not None:
+            cmds[i] = torch.tensor(value, device=device)
+    return cmds
+
+
+def sub_keyboard_event(event, *args, **kwargs) -> bool:
+
+    if len(custom_rl_env.base_command) > 0:
+        if event.type == carb.input.KeyboardEventType.KEY_PRESS:
+            if event.input.name == "W":
+                custom_rl_env.base_command["0"] = [CMD_LIN_VEL, 0, 0]
+            if event.input.name == "S":
+                custom_rl_env.base_command["0"] = [-CMD_LIN_VEL, 0, 0]
+            if event.input.name == "A":
+                custom_rl_env.base_command["0"] = [0, CMD_SIDE_VEL if CMD_SIDE_VEL is not None else CMD_LIN_VEL, 0]
+            if event.input.name == "D":
+                custom_rl_env.base_command["0"] = [0, -(CMD_SIDE_VEL if CMD_SIDE_VEL is not None else CMD_LIN_VEL), 0]
+            if event.input.name == "Q":
+                custom_rl_env.base_command["0"] = [0, 0, CMD_ANG_VEL]
+            if event.input.name == "E":
+                custom_rl_env.base_command["0"] = [0, 0, -CMD_ANG_VEL]
+
+            if len(custom_rl_env.base_command) > 1:
+                if event.input.name == "I":
+                    custom_rl_env.base_command["1"] = [CMD_LIN_VEL, 0, 0]
+                if event.input.name == "K":
+                    custom_rl_env.base_command["1"] = [-CMD_LIN_VEL, 0, 0]
+                if event.input.name == "J":
+                    custom_rl_env.base_command["1"] = [0, CMD_SIDE_VEL if CMD_SIDE_VEL is not None else CMD_LIN_VEL, 0]
+                if event.input.name == "L":
+                    custom_rl_env.base_command["1"] = [0, -(CMD_SIDE_VEL if CMD_SIDE_VEL is not None else CMD_LIN_VEL), 0]
+                if event.input.name == "U":
+                    custom_rl_env.base_command["1"] = [0, 0, CMD_ANG_VEL]
+                if event.input.name == "O":
+                    custom_rl_env.base_command["1"] = [0, 0, -CMD_ANG_VEL]
+        elif event.type == carb.input.KeyboardEventType.KEY_RELEASE:
+            for i in range(len(custom_rl_env.base_command)):
+                custom_rl_env.base_command[str(i)] = [0, 0, 0]
+    return True
+
+
+def setup_custom_env():
+    """Load a custom visual environment USD into the stage.
+
+    This must be called BEFORE env.get_observations() (i.e. before the first
+    policy-driven physics step) so that collision meshes and materials are
+    fully composed before PhysX runs its first broad-phase query.
+
+    The hospital USD bundles Materials/ and Props/ as relative sub-layers; USD
+    resolves them automatically from the file's own directory — no explicit
+    sub-layer loading is required here.
+
+    Coordinate alignment:
+      • hospital.usd has its ground floor at z = 0, matching IsaacLab's
+        default terrain plane (/World/ground).  Go2 spawns ~0.5 m above that
+        plane, so no spawn-offset adjustment is needed for a single-env run.
+      • The hospital prim is anchored at World origin (0, 0, 0).  With
+        env_spacing = 2.5 m and a single env the robot spawns near (0, 0),
+        placing it at the hospital entrance corridor.  Adjust the translation
+        below if a different spawn region is preferred.
+    """
+    try:
+        if args_cli.custom_env == "office":
+            cfg_scene = sim_utils.UsdFileCfg(
+                usd_path=str(REPO_ROOT / "assets" / "env" / "big_scene" / "office" / "office_navigation.usda")
+            )
+            cfg_scene.func("/World/office", cfg_scene, translation=(0.0, 0.0, 0.0))
+
+        if args_cli.custom_env == "hospital":
+            # Backward-compatible manual launch: use the labeled open-door
+            # overlay so manual runs match the Data_collection pipeline.
+            HOSPITAL_USD = str(
+                REPO_ROOT / "assets" / "env" / "big_scene" / "hospital" / "hospital_navigation.usda"
+            )
+            cfg_scene = sim_utils.UsdFileCfg(usd_path=HOSPITAL_USD)
+            cfg_scene.func("/World/hospital", cfg_scene, translation=(0.0, 0.0, 0.0))
+            # The hospital USD contains a CollisionPlane prim at z=0 which is
+            # exactly coincident with IsaacLab's /World/ground plane.  Two
+            # overlapping PhysX collision planes produce conflicting contact
+            # normals that lock the robot in place.  Deactivate it so only
+            # /World/ground drives foot contact.
+            import omni.usd
+            stage = omni.usd.get_context().get_stage()
+            num_planes = _deactivate_hospital_collision_planes(stage)
+            if num_planes == 0:
+                print("[WARN] Hospital CollisionPlane prim not found — check path")
+            print("[INFO] Hospital environment loaded at /World/hospital")
+
+    except Exception as e:
+        print(
+            f"Error loading custom environment ({e}). "
+            "For warehouse/office, download envs from: "
+            "https://drive.google.com/drive/folders/1vVGuO1KIX1K6mD6mBHDZGm9nk2vaRyj3?usp=sharing"
+        )
+
+
+_deactivate_hospital_collision_planes = hospital_scene._deactivate_hospital_collision_planes
+
+def _deactivate_warehouse_collision_planes(stage) -> int:
+    """Disable duplicate ground-plane prims under the imported warehouse."""
+    warehouse_root = stage.GetPrimAtPath("/World/warehouse")
+    if not warehouse_root or not warehouse_root.IsValid():
+        return 0
+
+    candidate_names = {"CollisionPlane", "GroundPlane", "WorldGrid"}
+    deactivated = 0
+    for prim in stage.Traverse():
+        path = str(prim.GetPath())
+        if not path.startswith("/World/warehouse/"):
+            continue
+        if prim.GetName() not in candidate_names:
+            continue
+        prim.SetActive(False)
+        deactivated += 1
+        print(f"[INFO] Warehouse duplicate ground prim deactivated: {path}")
+    return deactivated
+
+
+def _spawn_hospital_usd(prim_path: str, cfg, translation=None, orientation=None):
+    def on_loaded(stage, path):
+        _record_custom_scene_bounds(stage, path)
+        if args_cli.robot == 'b2w':
+            from core.b2w_sensor_geometry import build_sensor_mesh
+            build_sensor_mesh(stage, path)
+
+    return hospital_scene._spawn_hospital_usd(
+        prim_path, cfg, translation=translation, orientation=orientation,
+        on_loaded=on_loaded,
+    )
+
+def _spawn_warehouse_usd(prim_path: str, cfg, translation=None, orientation=None):
+    """Spawn the labeled warehouse USD.
+
+    Uses the pre-labeled warehouse scene so that semantic segmentation is
+    available from the first frame.  Loading BEFORE gym.make() ensures the
+    warehouse collision geometry is present during PhysX initialisation and
+    avoids mid-episode geometry streaming glitches.
+    """
+    from isaaclab.sim.spawners.from_files import spawn_from_usd
+    import omni.usd
+    prim = spawn_from_usd(prim_path, cfg, translation=translation, orientation=orientation)
+    stage = omni.usd.get_context().get_stage()
+    repaired_labels = _reconcile_navigation_semantics(stage, prim_path)
+    annotation_count = _count_semantic_annotations(stage, prim_path)
+    if annotation_count == 0:
+        raise RuntimeError(f"Labeled warehouse USD has no semantic annotations: {cfg.usd_path}")
+    num_planes = _deactivate_warehouse_collision_planes(stage)
+    from core.ground_friction import apply_scene_ground_friction
+    apply_scene_ground_friction(stage, prim_path)
+    _record_custom_scene_bounds(stage, prim_path)
+    if num_planes == 0:
+        print("[WARN] Warehouse GroundPlane not found during spawn — check USD prim path")
+    else:
+        print(
+            f"[INFO] Warehouse spawned with {annotation_count} semantic annotations; "
+            f"{num_planes} duplicate ground prim(s) deactivated; "
+            f"{repaired_labels} navigation label(s) reconciled"
+        )
+    return prim
+
+
+_has_direct_semantic_annotation = hospital_scene._has_direct_semantic_annotation
+
+_reconcile_navigation_semantics = hospital_scene._reconcile_navigation_semantics
+
+_count_semantic_annotations = hospital_scene._count_semantic_annotations
+
+_count_stair_obstacle_labels = hospital_scene._count_stair_obstacle_labels
+
+_label_named_navigation_geometry = hospital_scene._label_named_navigation_geometry
+
+_label_named_railing_geometry = hospital_scene._label_named_railing_geometry
+
+def _label_unannotated_geometry(stage, root_path: str, profile_hint: str) -> dict[str, int]:
+    """Attach inferred class labels to every unlabeled renderable USD prim."""
+    root = stage.GetPrimAtPath(root_path)
+    if not root or not root.IsValid():
+        return {}
+    counts: dict[str, int] = {}
+    preserved = 0
+    for prim in Usd.PrimRange(root):
+        # Instance proxies cannot be authored directly. Label their instance
+        # roots so referenced geometry inherits the class at render time.
+        is_renderable = prim.IsA(UsdGeom.Gprim) or prim.IsInstance()
+        if not prim.IsActive() or not is_renderable:
+            continue
+        if _has_direct_semantic_annotation(prim):
+            preserved += 1
+            continue
+        class_name = infer_semantic_class(str(prim.GetPath()), profile_hint)
+        if _set_semantic_class(prim, class_name):
+            counts[class_name] = counts.get(class_name, 0) + 1
+    if preserved:
+        counts["preserved"] = preserved
+    return counts
+
+
+def _spawn_generic_usd(prim_path: str, cfg, translation=None, orientation=None):
+    """Spawn and label a Data_collection-provided USD before sensors start."""
+    global _SPATIAL_MAP_METADATA
+    from isaaclab.sim.spawners.from_files import spawn_from_usd
+
+    prim = spawn_from_usd(prim_path, cfg, translation=translation, orientation=orientation)
+    import omni.usd
+
+    stage = omni.usd.get_context().get_stage()
+    label_mode = os.environ.get("SEMANTIC_LABEL_MODE", "").strip()
+    from core.ground_friction import apply_scene_ground_friction
+    if label_mode == "manual_labeled":
+        annotation_count = _count_semantic_annotations(stage, prim_path)
+        if annotation_count == 0:
+            raise RuntimeError(
+                f"Manual-labeled USD has no semantic annotations: {cfg.usd_path}"
+            )
+        _record_custom_scene_bounds(stage, prim_path)
+        apply_scene_ground_friction(stage, prim_path)
+        _SPATIAL_MAP_METADATA = {"semantic_annotation_count": annotation_count}
+        print(
+            f"[INFO] Manual-labeled custom USD spawned at {prim_path}: "
+            f"annotations={annotation_count} asset={cfg.usd_path}"
+        )
+        return prim
+    if label_mode != "runtime_auto":
+        raise RuntimeError(
+            "External USD profile must use SEMANTIC_LABEL_MODE=manual_labeled "
+            f"or runtime_auto, got '{label_mode}'"
+        )
+    counts = _label_unannotated_geometry(
+        stage,
+        prim_path,
+        os.environ.get("DATA_COLLECTION_PROFILE", args_cli.custom_env),
+    )
+    if sum(counts.values()) == 0:
+        raise RuntimeError(f"No renderable geometry was labeled under {prim_path}: {cfg.usd_path}")
+    _record_custom_scene_bounds(stage, prim_path)
+    apply_scene_ground_friction(stage, prim_path)
+    _SPATIAL_MAP_METADATA = {"semantic_counts": counts}
+    summary = ", ".join(f"{name}={count}" for name, count in sorted(counts.items()))
+    print(f"[INFO] Generic custom USD labeled before sensor startup: {summary}")
+    print(f"[INFO] Generic custom USD spawned at {prim_path}: {cfg.usd_path}")
+    return prim
+
+
+def _spawn_procedural_layout(prim_path: str, cfg, translation=None, orientation=None):
+    """Spawn a deterministic obstacle layout and publish its free-space grid."""
+    global _CUSTOM_SCENE_BOUNDS, _CUSTOM_SCENE_PRIM_PATH, _VALID_SPAWN_POINTS
+    global _VALID_TRAVERSAL_POINTS, _INITIAL_SPAWN_POINTS
+    global _INITIAL_SPAWN_HEADINGS, _SPATIAL_MAP_METADATA
+
+    import omni.usd
+
+    stage = omni.usd.get_context().get_stage()
+    UsdGeom.Xform.Define(stage, prim_path)
+    kind = os.environ.get("PROCEDURAL_LAYOUT_KIND", "obstacles")
+    seed = int(os.environ.get("PROCEDURAL_LAYOUT_SEED", "42"))
+    rng = __import__("random").Random(seed)
+    rectangles: list[tuple[float, float, float, float, float]] = []
+
+    def add_box(
+        index: int,
+        x: float,
+        y: float,
+        sx: float,
+        sy: float,
+        height: float,
+        color: tuple[float, float, float] | None = None,
+        center_z: float | None = None,
+        object_orientation: tuple[float, float, float, float] | None = None,
+        semantic_class: str = "wall",
+    ) -> None:
+        box_cfg = sim_utils.CuboidCfg(
+            size=(sx, sy, height),
+            semantic_tags=[("class", semantic_class)],
+            collision_props=sim_utils.CollisionPropertiesCfg(collision_enabled=True),
+            visual_material=sim_utils.PreviewSurfaceCfg(
+                diffuse_color=color or (0.28 + 0.12 * (index % 3), 0.34, 0.42),
+                roughness=0.92,
+                metallic=0.0,
+            ),
+        )
+        spawn_kwargs = {
+            "translation": (x, y, height * 0.5 if center_z is None else center_z)
+        }
+        if object_orientation is not None:
+            spawn_kwargs["orientation"] = object_orientation
+        box_cfg.func(
+            f"{prim_path}/obstacle_{index:03d}", box_cfg, **spawn_kwargs
+        )
+        rectangles.append((x, y, sx * 0.5, sy * 0.5, height))
+
+    def add_cylinder(
+        index: int,
+        x: float,
+        y: float,
+        radius: float,
+        height: float,
+        color: tuple[float, float, float] | None = None,
+        center_z: float | None = None,
+        semantic_class: str = "column",
+    ) -> None:
+        cylinder_cfg = sim_utils.CylinderCfg(
+            radius=radius,
+            height=height,
+            semantic_tags=[("class", semantic_class)],
+            collision_props=sim_utils.CollisionPropertiesCfg(collision_enabled=True),
+            visual_material=sim_utils.PreviewSurfaceCfg(
+                diffuse_color=color or (0.32, 0.40 + 0.08 * (index % 3), 0.30),
+                roughness=0.88,
+                metallic=0.0,
+            ),
+        )
+        cylinder_cfg.func(
+            f"{prim_path}/obstacle_{index:03d}",
+            cylinder_cfg,
+            translation=(x, y, height * 0.5 if center_z is None else center_z),
+        )
+        # The free-space test uses a conservative axis-aligned footprint.
+        rectangles.append((x, y, radius, radius, height))
+
+    scene_spec_path = os.environ.get("PROCEDURAL_SCENE_SPEC", "").strip()
+    if scene_spec_path:
+        document = json.loads(Path(scene_spec_path).read_text(encoding="utf-8"))
+        if document.get("layout") != kind or int(document.get("seed", -1)) != seed:
+            raise ValueError(
+                f"Procedural scene spec does not match runtime layout/seed: {scene_spec_path}"
+            )
+        for index, obj in enumerate(document.get("objects", [])):
+            x, y, center_z = (float(value) for value in obj["position"])
+            color = tuple(float(value) for value in obj.get("color", (0.4, 0.4, 0.4)))
+            semantic_class = str(obj.get("semantic_class", "misc"))
+            if obj["shape"] == "box":
+                sx, sy, height = (float(value) for value in obj["size"])
+                object_orientation = obj.get("orientation")
+                add_box(
+                    index,
+                    x,
+                    y,
+                    sx,
+                    sy,
+                    height,
+                    color=color,
+                    center_z=center_z,
+                    object_orientation=(
+                        tuple(float(value) for value in object_orientation)
+                        if object_orientation is not None
+                        else None
+                    ),
+                    semantic_class=semantic_class,
+                )
+            elif obj["shape"] == "cylinder":
+                add_cylinder(
+                    index, x, y, float(obj["radius"]), float(obj["height"]),
+                    color=color, center_z=center_z, semantic_class=semantic_class,
+                )
+            else:
+                raise ValueError(f"Unknown procedural object shape: {obj['shape']}")
+
+        free_points = [tuple(float(value) for value in point) for point in document["valid_points"]]
+        traversal_points = [
+            tuple(float(value) for value in point)
+            for point in document.get("traversal_points", [])
+        ]
+        initial_points = [
+            tuple(float(value) for value in point) for point in document["spawn_points"]
+        ]
+        headings = [float(value) for value in document["spawn_headings"]]
+        bounds = tuple(float(value) for value in document["bounds"])
+        resolution = float(document["grid_resolution"])
+        _CUSTOM_SCENE_BOUNDS = bounds
+        _CUSTOM_SCENE_PRIM_PATH = prim_path
+        _VALID_SPAWN_POINTS = free_points
+        _VALID_TRAVERSAL_POINTS = traversal_points
+        _INITIAL_SPAWN_POINTS = initial_points
+        _INITIAL_SPAWN_HEADINGS = headings
+        _SPATIAL_MAP_METADATA = {
+            "sampling_mode": "scene_spec",
+            "scene_spec_format_version": int(document.get("format_version", 1)),
+            "scene_spec": scene_spec_path,
+            "layout": kind,
+            "seed": seed,
+            "event_types": document.get("event_types", []),
+            "event_anchors": document.get("event_anchors", []),
+            "event_waypoints": document.get("event_waypoints", []),
+            "metrics": document.get("metrics", {}),
+            "spawn_points": [list(point) for point in initial_points],
+            "terrain_parameters": document.get("terrain_parameters", {}),
+        }
+        _write_spatial_map(free_points, traversal_points, resolution)
+        print(
+            f"[INFO] Procedural scene spec loaded: {len(document['objects'])} objects, "
+            f"{len(free_points)} connected free points, {len(traversal_points)} traversal points, "
+            f"{len(initial_points)} initial spawns"
+        )
+        return stage.GetPrimAtPath(prim_path)
+
+    if kind == "maze":
+        index = 0
+        for x, y, sx, sy in ((0, -5, 10, .2), (0, 5, 10, .2), (-5, 0, .2, 10), (5, 0, .2, 10)):
+            add_box(index, x, y, sx, sy, 1.2)
+            index += 1
+        for wall_index, x in enumerate((-3.0, -1.0, 1.0, 3.0)):
+            gap = 3.2 if wall_index % 2 == 0 else -3.2
+            lower_length = max(gap - 0.7 - (-5.0), 0.1)
+            upper_length = max(5.0 - (gap + 0.7), 0.1)
+            add_box(index, x, -5.0 + lower_length * 0.5, .18, lower_length, 1.2)
+            index += 1
+            add_box(index, x, gap + 0.7 + upper_length * 0.5, .18, upper_length, 1.2)
+            index += 1
+        for x, y, sx, sy in ((-4, 0, 1.8, .18), (0, 0, 1.8, .18), (4, 0, 1.8, .18)):
+            add_box(index, x, y, sx, sy, 1.0)
+            index += 1
+    elif kind in {"obstacles", "sparse"}:
+        obstacle_count = 20 if kind == "obstacles" else 7
+        for index in range(obstacle_count):
+            for _ in range(100):
+                size_max = 1.35 if kind == "obstacles" else 0.90
+                sx = rng.uniform(0.45, size_max)
+                sy = rng.uniform(0.45, size_max)
+                position_limit = 4.5 if kind == "obstacles" else 3.8
+                x = rng.uniform(-position_limit, position_limit)
+                y = rng.uniform(-position_limit, position_limit)
+                if abs(x) < 1.2 and abs(y) < 1.2:
+                    continue
+                if all(abs(x - item[0]) > (sx * .5 + item[2] + .45) or abs(y - item[1]) > (sy * .5 + item[3] + .45) for item in rectangles):
+                    break
+            height = rng.uniform(0.5, 1.4)
+            if index % 3 == 0:
+                add_cylinder(index, x, y, max(sx, sy) * 0.5, height)
+            else:
+                add_box(index, x, y, sx, sy, height)
+        if kind == "obstacles":
+            add_box(100, -2.2, 0.0, .18, 5.5, 1.0)
+            add_box(101, 2.2, 0.0, .18, 5.5, 1.0)
+
+    resolution = 0.5
+    free_points: list[tuple[float, float, float]] = []
+    x = -4.5
+    while x <= 4.5 + 1e-6:
+        y = -4.5
+        while y <= 4.5 + 1e-6:
+            blocked = any(
+                abs(x - cx) <= hx + 0.85 and abs(y - cy) <= hy + 0.65
+                for cx, cy, hx, hy, _ in rectangles
+            )
+            if not blocked:
+                free_points.append((x, y, 0.0))
+            y += resolution
+        x += resolution
+
+    _CUSTOM_SCENE_BOUNDS = (-5.0, 5.0, -5.0, 5.0)
+    _CUSTOM_SCENE_PRIM_PATH = prim_path
+    _VALID_SPAWN_POINTS = free_points
+    _VALID_TRAVERSAL_POINTS = []
+    _write_spatial_map(free_points, [], resolution)
+    print(f"[INFO] Procedural {kind} layout: {len(rectangles)} obstacles, {len(free_points)} free points")
+    return stage.GetPrimAtPath(prim_path)
+
+
+_set_semantic_class = hospital_scene._set_semantic_class
+
+_label_ground_subtree = hospital_scene._label_ground_subtree
+
+def _configure_default_ground_for_custom_usd(stage) -> bool:
+    return hospital_scene.configure_default_ground(
+        stage, _CUSTOM_FLOOR_BOUNDS, _SPATIAL_MAP_METADATA,
+    )
+
+def _apply_procedural_terrain_from_env(env_cfg) -> None:
+    global _CUSTOM_SCENE_BOUNDS, _CUSTOM_SCENE_PRIM_PATH, _VALID_SPAWN_POINTS
+    global _VALID_TRAVERSAL_POINTS
+    kind = os.environ.get("PROCEDURAL_TERRAIN_KIND", "").strip()
+    if not kind:
+        return
+    if kind == "flat":
+        sub_terrains = {"flat": terrain_gen.MeshPlaneTerrainCfg(proportion=1.0)}
+    elif kind == "ramp":
+        sub_terrains = {
+            "ramp": terrain_gen.HfPyramidSlopedTerrainCfg(
+                proportion=1.0, slope_range=(0.12, 0.28), platform_width=2.0, border_width=0.25
+            )
+        }
+    elif kind == "stairs":
+        sub_terrains = {
+            "stairs": terrain_gen.MeshPyramidStairsTerrainCfg(
+                proportion=1.0, step_height_range=(0.10, 0.18), step_width=0.30,
+                platform_width=2.0, border_width=0.5, holes=False
+            )
+        }
+    elif kind == "pits":
+        sub_terrains = {
+            "pit": terrain_gen.MeshPitTerrainCfg(
+                proportion=0.6, pit_depth_range=(0.35, 0.9), platform_width=2.0, double_pit=False
+            ),
+            "gap": terrain_gen.MeshGapTerrainCfg(
+                proportion=0.4, gap_width_range=(0.35, 0.8), platform_width=2.0
+            ),
+        }
+    else:
+        raise ValueError(f"Unknown PROCEDURAL_TERRAIN_KIND={kind}")
+    generator = TerrainGeneratorCfg(
+        seed=int(os.environ.get("PROCEDURAL_LAYOUT_SEED", "42")),
+        size=(10.0, 10.0), border_width=2.0, num_rows=1, num_cols=1,
+        curriculum=False, use_cache=False, sub_terrains=sub_terrains,
+    )
+    env_cfg.scene.terrain = TerrainImporterCfg(
+        prim_path="/World/ground", terrain_type="generator", terrain_generator=generator,
+        collision_group=-1, physics_material=env_cfg.scene.terrain.physics_material,
+        debug_vis=False,
+    )
+    env_cfg.sim.physics_material = env_cfg.scene.terrain.physics_material
+    if env_cfg.scene.height_scanner is not None:
+        env_cfg.scene.height_scanner.mesh_prim_paths = ["/World/ground"]
+    if kind == "flat":
+        # The generated tile is 10x10 m. Keep one metre of stopping margin so
+        # a goal-conditioned controller cannot walk off its finite edge.
+        resolution = 0.5
+        free_points = [
+            (x * resolution, y * resolution, 0.0)
+            for x in range(-8, 9)
+            for y in range(-8, 9)
+        ]
+        _CUSTOM_SCENE_BOUNDS = (-5.0, 5.0, -5.0, 5.0)
+        _CUSTOM_SCENE_PRIM_PATH = "/World/ground"
+        _VALID_SPAWN_POINTS = free_points
+        _VALID_TRAVERSAL_POINTS = []
+        _write_spatial_map(free_points, [], resolution)
+    print(f"[INFO] Procedural terrain enabled: {kind}")
+
+
+NAVIGATION_SPEED_CONSTRAINTS = {}
+
+
+def navigation_constraints_cb(msg, num_robot):
+    try:
+        import json
+        data = json.loads(msg.data)
+        if (math.isfinite(data['timestamp']) and math.isfinite(data['navigation_limit'])
+                and data['navigation_limit'] >= 0):
+            NAVIGATION_SPEED_CONSTRAINTS[str(num_robot)] = data
+    except (ValueError, TypeError, KeyError):
+        pass  # invalid/missing constraint expires to a protective stop
+
+
+def cmd_vel_cb(msg, num_robot):
+    x = msg.linear.x
+    y = msg.linear.y
+    z = msg.angular.z
+    if not all(math.isfinite(value) for value in (x, y, z)):
+        return
+    custom_rl_env.base_command[str(num_robot)] = [x, y, z]
+    custom_rl_env.command_received_at[str(num_robot)] = (
+        omni.timeline.get_timeline_interface().get_current_time()
+        if args_cli.robot == 'b2w' else time.monotonic()
+    )
+
+
+def _request_episode_reset(_request, response):
+    """Queue a simulation reset for the main Isaac thread and wait for it."""
+    global _EPISODE_RESET_ERROR
+    with _EPISODE_RESET_LOCK:
+        if _EPISODE_RESET_REQUESTED.is_set():
+            response.success = False
+            response.message = "episode reset already pending"
+            return response
+        _EPISODE_RESET_ERROR = ""
+        _EPISODE_RESET_STARTED.clear()
+        _EPISODE_RESET_COMPLETED.clear()
+        _EPISODE_RESET_REQUESTED.set()
+    timeout = _spatial_float_env("EPISODE_RESET_SERVICE_TIMEOUT_SEC", 60.0)
+    print(f"[reset] Request queued; completion timeout={timeout:.1f}s", flush=True)
+    if not _EPISODE_RESET_COMPLETED.wait(timeout=timeout):
+        response.success = False
+        phase = "inside env.reset/state validation" if _EPISODE_RESET_STARTED.is_set() else "waiting for simulation loop"
+        response.message = f"simulation reset timed out after {timeout:.1f}s ({phase})"
+        return response
+    response.success = not _EPISODE_RESET_ERROR
+    response.message = _EPISODE_RESET_ERROR or "simulation reset complete"
+    return response
+
+
+def add_cmd_sub(num_envs):
+    from std_msgs.msg import String
+    node_test = rclpy.create_node("position_velocity_publisher")
+    for i in range(num_envs):
+        node_test.create_subscription(
+            Twist, f"{robot_namespace(i)}/cmd_vel", lambda msg, i=i: cmd_vel_cb(msg, str(i)), 10
+        )
+        node_test.create_subscription(String, f'{robot_namespace(i)}/navigation_speed_constraints',
+            lambda msg, i=i: navigation_constraints_cb(msg, str(i)), 10)
+        # Reset services are registered after the first successful simulation
+        # step. Command subscription alone does not imply RTX/physics readiness.
+    # Spin in a separate thread
+    def _spin_until_shutdown():
+        try:
+            rclpy.spin(node_test)
+        except Exception:
+            # rclpy raises ExternalShutdownException when the main thread
+            # performs the orderly shutdown below.
+            if rclpy.ok():
+                raise
+
+    thread = threading.Thread(target=_spin_until_shutdown, daemon=True)
+    thread.start()
+    return node_test, thread
+
+
+def specify_cmd_for_robots(numv_envs):
+    for i in range(numv_envs):
+        custom_rl_env.base_command[str(i)] = [0, 0, 0]
+
+
+def _parse_range_env(name: str) -> tuple[float, float] | None:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return None
+    try:
+        low, high = [float(part.strip()) for part in raw.split(",", 1)]
+    except Exception:
+        print(f"[WARN] Ignoring malformed {name}='{raw}', expected 'low,high'")
+        return None
+    if low > high:
+        low, high = high, low
+    return (low, high)
+
+
+def _apply_random_start_from_env(env_cfg) -> None:
+    enabled = os.environ.get("RANDOM_START_ENABLED", "false").lower() in {"1", "true", "yes", "on"}
+    if not enabled:
+        return
+
+    reset_base = getattr(getattr(env_cfg, "events", None), "reset_base", None)
+    if reset_base is None:
+        print("[WARN] RANDOM_START_ENABLED=true but env_cfg.events.reset_base is unavailable")
+        return
+
+    pose_range = dict(reset_base.params.get("pose_range", {}))
+    mapping = {
+        "x": _parse_range_env("RANDOM_START_X_RANGE"),
+        "y": _parse_range_env("RANDOM_START_Y_RANGE"),
+        "yaw": _parse_range_env("RANDOM_START_YAW_RANGE"),
+    }
+    for key, value in mapping.items():
+        if value is not None:
+            pose_range[key] = value
+    reset_base.params["pose_range"] = pose_range
+    dynamic = os.environ.get("DYNAMIC_SPATIAL_BOUNDS", "false").lower() in {
+        "1", "true", "yes", "on"
+    }
+    if dynamic:
+        reset_base.func = _reset_root_state_spatially_valid
+        print(f"[INFO] Obstacle-aware random start enabled; fallback pose_range={pose_range}")
+    else:
+        print(f"[INFO] Random start pose_range enabled: {pose_range}")
+
+
+def _log_robot_velocities(env, requested_commands, applied_commands, terrain_results):
+    """Report measured body velocity and raw requested command in physical units."""
+    robot = env.unwrapped.scene['robot']
+    linear = robot.data.root_lin_vel_b.tolist()
+    angular = robot.data.root_ang_vel_b.tolist()
+    for i, (velocity, omega) in enumerate(zip(linear, angular)):
+        requested = requested_commands[i]
+        applied = applied_commands[i]
+        result = terrain_results[i] if terrain_results else None
+        vx, vy = velocity[:2]
+        print(
+            f'[velocity robot{i}] t={env.unwrapped.sim.current_time:.3f} body frame '
+            f'request=({requested[0]:+.3f}, {requested[1]:+.3f}, {requested[2]:+.3f}) '
+            f'limited=({applied[0]:+.3f}, {applied[1]:+.3f}, {applied[2]:+.3f}) '
+            f'actual(vx,vy,wz)=({vx:+.3f}, {vy:+.3f}, {omega[2]:+.3f}) '
+            f'speed_xy={math.hypot(vx, vy):.3f} m/s '
+            + (f'terrain={result.state} cap={result.speed_limit:.3f} stairs_distance={result.distance_to_stairs:.3f} '
+               f'brake_distance={result.brake_distance:.3f} reason={result.reason} ' if result else '') +
+            (f'pos={tuple(round(v,3) for v in result.diagnostics["position"])} '
+             f'hazard_distance={result.diagnostics["hazard_distance"]:.3f} '
+             f'emergency={result.diagnostics["emergency"]} ' if result and getattr(result,'diagnostics',None) else '') +
+            f'[vx,vy: m/s; wz: rad/s]',
+            flush=True,
+        )
+
+
+def run_sim():
+    global _EPISODE_RESET_ERROR
+    if args_cli.cmd_source == "keyboard":
+        # Only subscribe to keyboard teleop in manual mode so it never races
+        # with the navigation stack over the same base_command buffer.
+        _input = carb.input.acquire_input_interface()
+        _appwindow = omni.appwindow.get_default_app_window()
+        _keyboard = _appwindow.get_keyboard()
+        _input.subscribe_to_keyboard_events(_keyboard, sub_keyboard_event)
+
+    """Run deploy-time inference with an RSL-RL checkpoint."""
+    from core.lab_policy import load_deployment_config
+    from configs.lab_deploy import Go2LabDeployCfg
+    from core.terrain_speed import TerrainSpeedConfig
+
+    def repo_path(value):
+        path = Path(value).expanduser()
+        return path if path.is_absolute() else REPO_ROOT / path
+
+    resume_path = str(repo_path(args_cli.policy_path))
+    lab_deployment = None
+    if args_cli.robot == 'go2':
+        lab_deployment = load_deployment_config(repo_path(args_cli.policy_config))
+    terrain_config = TerrainSpeedConfig.load(repo_path(args_cli.terrain_speed_config)) if args_cli.terrain_speed_limit else None
+    if terrain_config is not None and os.environ.get('NAV_SPEED_CONSTRAINTS', '0') == '1':
+        from dataclasses import replace
+        terrain_config = replace(terrain_config, navigation_constraints_enabled=True)
+    terrain_enabled = terrain_config is not None and terrain_config.enabled
+    if os.environ.get('NAV_SPEED_CONSTRAINTS','0') == '1' and not terrain_enabled:
+        raise RuntimeError('NAV_SPEED_CONSTRAINTS requires enabled terrain speed limiting; refusing to bypass navigation constraints')
+    command_limits = args_cli.max_velocity_command
+    if terrain_enabled and command_limits is None:
+        command_limits = (terrain_config.flat_max_vx, terrain_config.flat_max_vy, terrain_config.max_yaw_rate)
+    if args_cli.robot == 'b2w':
+        from configs.b2w_deploy import B2WDeployCfg
+        env_cfg = B2WDeployCfg()
+        if command_limits is not None:
+            raise ValueError('B2W command limits are defined by its locomotion profile')
+    else:
+        env_cfg = Go2LabDeployCfg()
+        env_cfg.configure(lab_deployment, command_limits)
+    print(f'[ground friction] default terrain static={env_cfg.scene.terrain.physics_material.static_friction:g} '
+          f'dynamic={env_cfg.scene.terrain.physics_material.dynamic_friction:g}')
+    actor_obs_dim = 60 if args_cli.robot == 'b2w' else 45
+    print(f'[INFO] Robot={args_cli.robot}, locomotion policy={resume_path}, terrain_speed={terrain_enabled}')
+    print('[INFO] B2W locomotion: 60D state, 16D joint/wheel action' if args_cli.robot == 'b2w'
+          else '[INFO] Lab TorchScript student: 45D, internal 10-frame term-wise history')
+
+    _apply_procedural_terrain_from_env(env_cfg)
+    _apply_random_start_from_env(env_cfg)
+
+    global CMD_LIN_VEL, CMD_ANG_VEL, CMD_SIDE_VEL
+    CMD_LIN_VEL, CMD_SIDE_VEL, CMD_ANG_VEL = env_cfg.lab_command_limits
+    print(
+        f"[INFO] {actor_obs_dim}D locomotion command limits enabled: "
+        f"lin={CMD_LIN_VEL:.1f} m/s, yaw={CMD_ANG_VEL:.1f} rad/s"
+    )
+
+    # add N robots to env
+    env_cfg.scene.num_envs = args_cli.robot_amount
+    specify_cmd_for_robots(env_cfg.scene.num_envs)
+
+    # --- Custom USD envs: inject BEFORE gym.make() via custom spawners ---------
+    # _spawn_hospital_usd deactivates the hospital's internal CollisionPlane
+    # immediately after loading the USD, so PhysX never sees two coincident
+    # ground planes during its first broad-phase reset (which happens inside
+    # gym.make).  This gives correct load order (scene + robot appear together)
+    # and avoids the base_contact-every-step bug from post-gym.make loading.
+    custom_env_usd_path = os.environ.get("CUSTOM_ENV_USD_PATH", "").strip()
+    custom_env_prim_path = os.environ.get("CUSTOM_ENV_PRIM_PATH", "").strip()
+    procedural_layout = os.environ.get("PROCEDURAL_LAYOUT_KIND", "").strip()
+
+    if procedural_layout:
+        layout_cfg = sim_utils.CuboidCfg(size=(0.1, 0.1, 0.1))
+        layout_cfg.func = _spawn_procedural_layout
+        env_cfg.scene.custom_env = AssetBaseCfg(
+            prim_path=f"/World/procedural_{procedural_layout}",
+            spawn=layout_cfg,
+        )
+
+    elif args_cli.custom_env == "hospital":
+        expected_hospital = (
+            REPO_ROOT / "assets" / "env" / "big_scene" / "hospital" / "hospital_navigation.usda"
+        ).resolve()
+        requested_hospital = Path(custom_env_usd_path).resolve() if custom_env_usd_path else expected_hospital
+        if requested_hospital != expected_hospital or not expected_hospital.is_file():
+            raise RuntimeError(f"Hospital must use labeled asset: {expected_hospital}")
+        HOSPITAL_USD = str(expected_hospital)
+        hospital_scene.configure_hospital_scene(env_cfg.scene, HOSPITAL_USD, _spawn_hospital_usd)
+        env_cfg.sim.physics_material = env_cfg.scene.terrain.physics_material
+
+    # Reuse the hospital loading path for warehouse: registering the USD as an
+    # AssetBaseCfg makes IsaacLab compose the scene together with the robot.
+    elif args_cli.custom_env == "warehouse":
+        expected_warehouse = (
+            REPO_ROOT / "assets" / "env" / "big_scene" / "warehouse" / "warehouse_navigation.usda"
+        ).resolve()
+        requested_warehouse = Path(custom_env_usd_path).resolve() if custom_env_usd_path else expected_warehouse
+        if requested_warehouse != expected_warehouse or not expected_warehouse.is_file():
+            raise RuntimeError(f"Warehouse must use labeled asset: {expected_warehouse}")
+        WAREHOUSE_USD = str(expected_warehouse)
+        warehouse_spawn_cfg = sim_utils.UsdFileCfg(usd_path=WAREHOUSE_USD)
+        warehouse_spawn_cfg.func = _spawn_warehouse_usd
+        env_cfg.scene.custom_env = AssetBaseCfg(
+            prim_path="/World/warehouse",
+            spawn=warehouse_spawn_cfg,
+        )
+
+    elif custom_env_usd_path:
+        prim_name = re.sub(r"[^0-9A-Za-z_]+", "_", args_cli.custom_env or "custom_env").strip("_")
+        generic_prim_path = custom_env_prim_path or f"/World/{prim_name or 'custom_env'}"
+        generic_spawn_cfg = sim_utils.UsdFileCfg(usd_path=custom_env_usd_path)
+        generic_spawn_cfg.func = _spawn_generic_usd
+        env_cfg.scene.custom_env = AssetBaseCfg(
+            prim_path=generic_prim_path,
+            spawn=generic_spawn_cfg,
+        )
+        print(f"[INFO] Data_collection USD env: {custom_env_usd_path} -> {generic_prim_path}")
+
+    # Backward-compatible direct launch path. Data_collection's office_asset
+    # profile uses CUSTOM_ENV_USD_PATH and therefore the generic AssetBaseCfg
+    # branch above.
+    elif args_cli.custom_env == "office":
+        setup_custom_env()
+
+    # create isaac environment (scene load + robot spawn; physics starts here)
+    env = gym.make(args_cli.task, cfg=env_cfg)
+    # The default/imported terrain otherwise has no Replicator label and is
+    # merged with every other unlabeled prim in semantic segmentation.
+    import omni.usd
+
+    semantic_stage = omni.usd.get_context().get_stage()
+    default_ground_hidden = _configure_default_ground_for_custom_usd(semantic_stage)
+    if not default_ground_hidden:
+        # The generator/imported terrain renders its mesh under child prims
+        # (/World/ground/<name>); Replicator semantics are per-prim, so the
+        # label must be applied to every renderable descendant, not just the
+        # root. Otherwise the floor falls back to structure/background and the
+        # semantic band fractions on flat scenes drop below the obstacle
+        # threshold, triggering random avoidance turns (pendulum motion).
+        _label_ground_subtree(semantic_stage, "/World/ground", "floor")
+    # wrap around environment for rsl-rl
+    env = RslRlVecEnvWrapper(env)
+    robot = env.unwrapped.scene["robot"]
+    if args_cli.robot == 'go2':
+        ordered_ids, ordered_names = robot.find_joints(GO2_MODEL_JOINT_NAMES, preserve_order=True)
+        print(f"[INFO] Go2 deploy joint order: {ordered_names} {ordered_ids}")
+    print(f"[INFO] {args_cli.robot} asset joint order: {robot.joint_names}")
+
+    # ── Load policy ───────────────────────────────────────────────────────────
+    from core.lab_policy import LabStudentPolicy
+    if args_cli.robot == 'b2w':
+        from core.b2w_policy import B2WLocomotionPolicy
+        policy = B2WLocomotionPolicy(resume_path, env.num_envs, env.device)
+    else:
+        policy = LabStudentPolicy(resume_path, env.num_envs, env.device, lab_deployment)
+    terrain_adapter = None
+    env.unwrapped.navigation_speed_constraints = NAVIGATION_SPEED_CONSTRAINTS
+    if terrain_enabled:
+        from core.terrain_runtime import TerrainCommandAdapter
+        # Include every active static collision source, including the existing
+        # fallback plane even when hidden from rendering. Robots are excluded by the index.
+        terrain_adapter = TerrainCommandAdapter(env.unwrapped, semantic_stage, ['/World'], terrain_config, log_enabled=False,
+            ros_time_provider=omni.timeline.get_timeline_interface().get_current_time)
+        env.unwrapped.terrain_command_adapter = terrain_adapter
+    print(f"[INFO]: Loading model checkpoint from: {resume_path}")
+
+    # initialize ROS2 node
+    rclpy.init()
+    base_node = RobotBaseNode(env_cfg.scene.num_envs)
+    cmd_node = None
+    cmd_spin_thread = None
+    if args_cli.cmd_source == "ros2":
+        cmd_node, cmd_spin_thread = add_cmd_sub(env_cfg.scene.num_envs)
+        print(f"[INFO] Command source: ROS2 (/{robot_namespace(0)}/cmd_vel -> locomotion)")
+    else:
+        print("[INFO] Command source: keyboard (W/S/A/D/Q/E)")
+
+    # Attach sensors and create render products AFTER the full scene
+    # (including custom env) is on stage, but before the first obs step.
+    annotator_lst = []
+    if args_cli.robot == 'go2':
+        UnitreeL1_annotator_lst = add_rtx_lidar(env_cfg.scene.num_envs, args_cli.robot, "UnitreeL1", False)
+        ExtraLidar_annotator_lst = add_rtx_lidar(env_cfg.scene.num_envs, args_cli.robot, "Extra", False)
+        annotator_lst = UnitreeL1_annotator_lst + ExtraLidar_annotator_lst
+        add_camera(env_cfg.scene.num_envs)
+    else:
+        from core.b2w_rgb_camera import add_b2w_rgb_cameras
+        add_b2w_rgb_cameras(env.unwrapped.scene, env_cfg.scene.raycast_camera)
+        from core.b2w_follow_camera import add_b2w_follow_cameras
+        add_b2w_follow_cameras(env.unwrapped.scene)
+
+    # create ros2 camera stream omnigraph (rgb + depth + semantic_segmentation)
+    for i in range(env_cfg.scene.num_envs):
+        if args_cli.robot == 'go2':
+            create_front_cam_omnigraph(i)
+
+    # First observation collection — triggers the first policy-driven step.
+    # Everything above must be fully on stage before this call.
+    obs, _ = env.get_observations()
+
+    # Log initial observation stats before any policy step
+    # print(f"[DBG init] obs min={obs.min().item():.4f}  max={obs.max().item():.4f}  "
+    #       f"mean={obs.mean().item():.4f}  finite={torch.isfinite(obs).all().item()}")
+    # print(f"[DBG init] obs={obs[0].tolist()}")
+
+    def _require_finite_runtime(name, value):
+        if torch.is_tensor(value):
+            if not torch.isfinite(value).all():
+                raise RuntimeError(f"Non-finite {name}; Isaac runtime is unhealthy")
+            return
+        if isinstance(value, dict):
+            for key, item in value.items():
+                _require_finite_runtime(f"{name}.{key}", item)
+        elif isinstance(value, (tuple, list)):
+            for index, item in enumerate(value):
+                _require_finite_runtime(f"{name}[{index}]", item)
+
+    # simulate environment
+    _dbg_step = 0
+    _dbg_resets = 0
+    _dbg_timeouts = 0
+    _next_velocity_log_at = time.monotonic()
+    shutdown_requested = threading.Event()
+
+    def _request_orderly_shutdown(signum, _frame):
+        if not shutdown_requested.is_set():
+            print(
+                f"[INFO] Received signal {signum}; stopping Isaac cleanly",
+                flush=True,
+            )
+            shutdown_requested.set()
+
+    signal.signal(signal.SIGTERM, _request_orderly_shutdown)
+    signal.signal(signal.SIGINT, _request_orderly_shutdown)
+
+    while simulation_app.is_running() and not shutdown_requested.is_set():
+        # run everything in inference mode
+        with torch.inference_mode():
+            if _EPISODE_RESET_REQUESTED.is_set():
+                _EPISODE_RESET_STARTED.set()
+                reset_started_at = time.monotonic()
+                print("[reset] Simulation loop starting env.reset()", flush=True)
+                try:
+                    for robot_index in range(env_cfg.scene.num_envs):
+                        custom_rl_env.base_command[str(robot_index)] = [0, 0, 0]
+                    if terrain_adapter is not None:
+                        terrain_adapter.reset()
+                    obs, _ = env.reset()
+                    policy.reset()
+                    _require_finite_runtime("reset observation", obs)
+                    _require_finite_runtime(
+                        "reset robot root state",
+                        env.unwrapped.scene["robot"].data.root_state_w,
+                    )
+                    _dbg_resets += env_cfg.scene.num_envs
+                    print(
+                        "[INFO] Data-collection episode reset complete; "
+                        "robot respawned from collision-free spatial candidates",
+                        flush=True,
+                    )
+                except Exception as error:
+                    _EPISODE_RESET_ERROR = str(error)
+                    print(f"[ERROR] Episode reset failed: {error}", flush=True)
+                finally:
+                    print(f"[reset] Reset processing took {time.monotonic() - reset_started_at:.2f}s", flush=True)
+                    _EPISODE_RESET_REQUESTED.clear()
+                    _EPISODE_RESET_COMPLETED.set()
+                continue
+            # agent stepping
+            _require_finite_runtime("policy observation", obs)
+            actions = policy(obs)
+            _require_finite_runtime("policy action", actions)
+            requested_commands = env.unwrapped.lab_requested_command.tolist()
+            applied_commands = env.unwrapped.lab_applied_command.tolist()
+            terrain_results = list(terrain_adapter.results) if terrain_adapter else []
+            # env stepping
+            obs, _, terminated, extras = env.step(actions)
+            policy.reset(terminated)
+            _require_finite_runtime("step observation", obs)
+            _require_finite_runtime(
+                "step robot root state",
+                env.unwrapped.scene["robot"].data.root_state_w,
+            )
+            _dbg_resets += terminated.sum().item()
+            if "time_outs" in extras:
+                _dbg_timeouts += extras["time_outs"].sum().item()
+            pub_robo_data_ros2(
+                args_cli.robot,
+                env_cfg.scene.num_envs,
+                base_node,
+                env,
+                annotator_lst,
+                base_commands=custom_rl_env.base_command,
+                requested_commands=requested_commands,
+                applied_commands=applied_commands,
+                terrain_results=terrain_results,
+                timestamp_seconds=omni.timeline.get_timeline_interface().get_current_time(),
+            )
+            # --- debug: print early root state so we can distinguish
+            # physics-state corruption from render-only issues ---
+            if _dbg_step == 0 and cmd_node is not None:
+                for robot_index in range(env_cfg.scene.num_envs):
+                    cmd_node.create_service(
+                        Trigger, f"{robot_namespace(robot_index)}/reset_episode", _request_episode_reset)
+                print("[reset] Services ready after first successful simulation step", flush=True)
+            _dbg_step += 1
+            if args_cli.velocity_log_interval > 0:
+                now = time.monotonic()
+                if now >= _next_velocity_log_at:
+                    _log_robot_velocities(env, requested_commands, applied_commands, terrain_results)
+                    _next_velocity_log_at = now + args_cli.velocity_log_interval
+            if args_cli.max_steps > 0 and _dbg_step >= args_cli.max_steps:
+                print(f'[INFO] Completed {args_cli.max_steps} finite simulation steps', flush=True)
+                shutdown_requested.set()
+            _should_log_dbg = (
+                (_dbg_step <= 5)
+                or (_dbg_step <= 50 and _dbg_step % 10 == 0)
+                or (_dbg_step <= 200 and _dbg_step % 50 == 0)
+            )
+            if _should_log_dbg:
+                robot = env.unwrapped.scene["robot"]
+                base_pos    = robot.data.root_pos_w[0].tolist()
+                base_quat   = robot.data.root_quat_w[0].tolist()
+                base_vel    = robot.data.root_lin_vel_w[0].tolist()
+                cmd_obs_start = 6 if obs.shape[1] == 45 else 9
+                obs_cmd     = obs[0, cmd_obs_start:cmd_obs_start + 3].tolist()
+                act_max     = actions.abs().max().item()
+                max_torque  = robot.data.applied_torque[0].abs().max().item()
+                quat_norm   = float(robot.data.root_quat_w[0].norm().item())
+                state_finite = bool(
+                    torch.isfinite(robot.data.root_pos_w[0]).all()
+                    and torch.isfinite(robot.data.root_quat_w[0]).all()
+                    and torch.isfinite(robot.data.root_lin_vel_w[0]).all()
+                )
+                # Sample first annotator to print beamId range (only first 2 steps)
+                try:
+                    _raw = annotator_lst[0]["annotator_object"].get_data()["data"]
+                    if _raw is not None and _raw.size > 0 and _raw.dtype.names and "beamId" in _raw.dtype.names:
+                        _beam = _raw["beamId"]
+                        _beam_info = f"  beamId=[{int(_beam.min())},{int(_beam.max())}]"
+                    else:
+                        _beam_info = "  beamId=N/A"
+                except Exception:
+                    _beam_info = ""
+                # print(
+                #     f"[DBG step={_dbg_step}]"
+                #     f"  cmd={custom_rl_env.base_command}"
+                #     f"  obs_cmd={[round(v,3) for v in obs_cmd]}"
+                #     f"  pos={[round(v,3) for v in base_pos]}"
+                #     f"  quat={[round(v,3) for v in base_quat]}"
+                #     f"  quat_norm={quat_norm:.4f}"
+                #     f"  pos_z={base_pos[2]:.4f}"
+                #     f"  vel_xy={[round(v,3) for v in base_vel[:2]]}"
+                #     f"  max_action={act_max:.4f}"
+                #     f"  max_torque={max_torque:.4f}"
+                #     f"  finite={state_finite}"
+                #     f"  total_resets={int(_dbg_resets)}"
+                #     f"  total_timeouts={int(_dbg_timeouts)}"
+                #     + _beam_info
+                # )
+                # if _dbg_step <= 5:
+                #     print(f"[DBG step={_dbg_step}] actions={[round(v,4) for v in actions[0].tolist()]}")
+                #     print(f"[DBG step={_dbg_step}] obs={[round(v,4) for v in obs[0].tolist()]}")
+
+    # Keep ROS alive while the environment tears down its Replicator writers;
+    # shutting rclpy down first makes OmniGraph abort while publishing cameras.
+    if terrain_adapter is not None:
+        terrain_adapter.close()
+    env.close()
+    for node in (cmd_node, base_node):
+        if node is not None:
+            try:
+                node.destroy_node()
+            except Exception:
+                pass
+    if rclpy.ok():
+        rclpy.shutdown()
+    if cmd_spin_thread is not None:
+        cmd_spin_thread.join(timeout=2.0)
+    simulation_app.close()

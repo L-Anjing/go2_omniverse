@@ -1,0 +1,70 @@
+robot:
+  type: go2
+  base_frame: base_link
+  length: 0.7
+  width: 0.31
+  height: 0.4
+  base_height: 0.4
+  max_linear_velocity: 1.2
+  max_angular_velocity: 1.5
+  max_linear_acceleration: 0.6
+  max_angular_acceleration: 1.0
+  cmd_topic: /cmd_vel
+  odom_topic: /odom
+  odom_frame: odom
+  footprint_inflation_m: 0.05
+  odometry_source: isaac_physics_pose_3d
+  wheel_odometry: false
+lidar:
+  enabled: true
+  frame_id: livox_frame
+  topic: /livox/lidar
+  position:
+    x: 0.0
+    y: 0.0
+    z: 0.16
+  orientation:
+    roll: 0.0
+    pitch: 0.0
+    yaw: 0.0
+  horizontal_samples: 360
+  vertical_samples: 64
+  vertical_min_deg: -7.0
+  vertical_max_deg: 52.0
+  frequency: 10.0
+  min_range: 0.1
+  max_range: 40.0
+  model: thermalnav_rtx_3d
+  mapping_max_range: 40.0
+imu:
+  enabled: true
+  frame_id: livox_imu_frame
+  topic: /livox/imu
+  position:
+    x: 0.0
+    y: 0.0
+    z: 0.16
+  orientation:
+    roll: 0.0
+    pitch: 0.0
+    yaw: 0.0
+  frequency: 100.0
+thermal_camera:
+  enabled: true
+  type: monocular
+  frame_id: thermal_camera_link
+  optical_frame_id: thermal_camera_optical_frame
+  image_topic: /thermal/image_raw
+  camera_info_topic: /thermal/camera_info
+  position:
+    x: 0.32487
+    y: -0.00095
+    z: 0.05362
+  orientation:
+    roll: 0.0
+    pitch: 0.0
+    yaw: 0.0
+  width: 320
+  height: 240
+  horizontal_fov_deg: 70.0
+  frequency: 10.0

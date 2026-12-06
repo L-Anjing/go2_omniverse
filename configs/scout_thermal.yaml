@@ -1,0 +1,18 @@
+# Synthetic surface temperature proxy, not radiometric temperature measurement.
+kelvin_per_count: 0.01
+min_kelvin: 250.0
+max_kelvin: 350.0
+noise_sigma_kelvin: 0.0
+instance_variation_kelvin: 0.0
+temperatures:
+  unknown: 293.15
+  background: 293.15
+  floor: 291.15
+  wall: 293.15
+  ceiling: 296.15
+  furniture: 295.15
+  door: 293.15
+  glass: 293.15
+  equipment: 295.15
+  heat_source: 307.15
+  person: 307.15

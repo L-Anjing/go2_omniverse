@@ -1,0 +1,13 @@
+{
+  "seed": 42,
+  "height_m": 1.70,
+  "occluders": [
+    {"id": "equipment_screen", "center": [3.4, 0.9, 0.452], "size": [0.6, 0.8, 0.9]}
+  ],
+  "people": [
+    {"id": "person_01", "asset": "F_Medical_01", "xy": [4.0, 0.8], "yaw_deg": -90, "location": "entrance_open_area"},
+    {"id": "person_02", "asset": "M_Medical_01", "xy": [1.2, 7.0], "yaw_deg": 90, "location": "north_room"},
+    {"id": "person_03", "asset": "F_Medical_01", "xy": [-2.0, 7.0], "yaw_deg": -90, "location": "adjacent_north_room"},
+    {"id": "person_04", "asset": "M_Medical_01", "xy": [12.6, 2.0], "yaw_deg": 90, "location": "east_room"}
+  ]
+}

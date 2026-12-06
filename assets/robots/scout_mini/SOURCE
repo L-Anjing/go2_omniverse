@@ -1,0 +1,5 @@
+AgileX SCOUT MINI description, copied from the existing scout_description package.
+Source: https://github.com/agilexrobotics/scout_ros2/tree/humble
+The expanded scout_thermalnav.urdf and mesh snapshot match the local interface
+contract at thermal_detection_explore commit e25855e. These are robot assets,
+not exploration algorithm code. LICENSE is preserved alongside the assets.
