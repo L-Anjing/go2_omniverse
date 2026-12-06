@@ -53,7 +53,7 @@ Go2 的部署元数据保存在 `checkpoints/go2/moe_cts/export/config.yaml`；�
 |---|---|
 | `/cmd_vel` | 可靠 Twist；前向速度与偏航速度，限速、加速度限制、非有限值/横向指令拒绝 |
 | `/odom` | 真实物理位姿及本体速度，目标 50 Hz；不是 LiDAR SLAM |
-| `/livox/lidar` | 完整 XYZ PointCloud2，`livox_frame`，360°三维 RTX，目标 10 Hz，不裁剪导航高度 |
+| `/livox/lidar` | 完整 XYZ PointCloud2，RTX 直接输出世界坐标，消息 frame 为 `odom`，360°三维 RTX，目标 10 Hz，不裁剪导航高度 |
 | `/livox/imu` | 实际 IMU，比力含重力，目标 100 Hz |
 | `/thermal/image_raw` | 320×240 mono16，0.01 K/count，目标 10 Hz |
 | `/thermal/camera_info` | 从实际渲染模型读取内参，与热图同时间戳、optical frame |
@@ -72,7 +72,15 @@ Scout 另外发布 `/wheel/odom`，由测量轮关节增量独立积分。Go2 �
 
 Fast DDS 使用 `configs/fastdds_udp.xml` 的本机 UDP 配置。默认 `ROS_DOMAIN_ID=17`，可通过环境覆盖；算法侧应使用相同 domain 和兼容 DDS 配置，并启用 `use_sim_time`。Isaac Python 与系统 Humble Python 隔离，通过仅本机当前用户可访问的认证 IPC 传输传感器测量值。
 
-`ROS_LOCALHOST_ONLY` 默认 0，与现有算法启动器一致；网络仍由 XML 的 127.0.0.1 白名单限制。启动终端会输出 DDS 配置、场景加载、传感器就绪、物理状态和每 5 秒的 `BRIDGE_STATUS`。其中 `subscribers` 表示传感器订阅数，`cmd_sources` 和 `cmd_received` 表示实际控制发布者及已接收指令数。详细 Isaac 日志保留在 `.runtime/sim.log`。算法测试使用其独立启动器与原 `pipeline.rviz`，仿真启动器不启动这些组件。
+`ROS_LOCALHOST_ONLY` 默认 0，与现有算法启动器一致；网络仍由 XML 的 127.0.0.1 白名单限制。启动终端会输出 DDS 配置、场景加载、传感器就绪、物理状态和每 5 秒的 `BRIDGE_STATUS`。其中 `subscribers` 表示传感器订阅数，`cmd_sources` 和 `cmd_received` 表示控制话题的发布者集合及已接收指令数；`received_twist`、`applied_v_w`、`measured_yaw_rate` 分别为最近收到的指令、经过租约/限速/接触保护后的执行指令和物理偏航速度。`BRIDGE_FIRST_MOTION` 记录每次启动/重置后的第一条非零指令，不表示发布者集合中的每个节点都发送了这条指令。详细 Isaac 日志保留在 `.runtime/sim.log`。算法测试使用其独立启动器与原 `pipeline.rviz`，仿真启动器不启动这些组件。
+
+### 转动与点云对齐
+
+普通仿真没有自动启动转圈；只有显式 `--motion-test` 才会生成测试转向，算法的 MOVE/ALIGN、LOOK 仍可发送转向指令。排查时先独立启动仿真，确认 `cmd_received=0`、`applied_v_w=[0,0]` 时是否发生物理偏航，再启动算法并对齐第一条非零指令与算法 EXEC 状态。
+
+RTX 完整扫描缓冲区采用 `transformPoints=True`，由传感器输出世界坐标；桥接端以 `odom` 发布，避免把扫描再次乘以读取时刻的机器人姿态。物理安装坐标系 `base_link→livox_frame` 仍保留，供算法查询射线原点。点云时间使用 `outputTimestamp=True` 返回的最大采集时间（纳秒转秒），不再用读取时间替换；旧缓冲区不重复发布，LiDAR 读取也不再依赖热相机采样频率。非空点云缺少有效时间戳会明确报错，不发布错位数据。此改动不增加 SLAM，也不宣称完成逐点去畸变。
+
+本地仅验证了合成旋转墙面坐标契约、时间戳/重复缓冲区和无指令控制；Isaac Sim 4.5 RTX 实机运行、转动中墙面对齐及性能验证 **NOT RUN**，需服务器复测。RTX 的坐标开关与时间戳接口参见 [NVIDIA 扫描缓冲区文档](https://docs.isaacsim.omniverse.nvidia.com/5.1.0/py/source/extensions/isaacsim.sensors.rtx/docs/ogn/OgnIsaacCreateRTXLidarScanBuffer.html)（在线可访问的是 5.1 文档，不能代替服务器 4.5 验证）。
 
 实际连接测试记录在 `.runtime/connection_validation.json`：算法传感器 readiness 通过、ROSE2 响应成功、初始扫描完成，并有实际 MOVE/LOOK 执行。导航中的动态重规划失败仍按失败保留，连接通过不代表所有探索动作通过。LineFit 位于算法侧的地面/局部表面处理，仿真发布完整原始 XYZ，不复制或替代该算法。
 

@@ -32,7 +32,7 @@ def relay(name,pipe,stream):
     last_state=0.
     for line in pipe:
         stream.write(line);stream.flush()
-        selected=line.startswith(('SCOUT_PHYSICS_READY','SCENE_ASSETS_READY','SCENE_PEOPLE_PLACED','BRIDGE_STATUS','SCOUT_COMPLETED'))
+        selected=line.startswith(('SCOUT_PHYSICS_READY','SCENE_ASSETS_READY','SCENE_PEOPLE_PLACED','BRIDGE_STATUS','BRIDGE_FIRST_MOTION','SCOUT_COMPLETED'))
         if line.startswith('SCOUT_STATE') and time.monotonic()-last_state>=5:
             last_state=time.monotonic()
             try:

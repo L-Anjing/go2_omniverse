@@ -304,6 +304,7 @@ try:
             offset=base_com+2*np.cross(q[1:],np.cross(q[1:],base_com)+q[0]*base_com)
             base_velocity=robot.get_linear_velocity()-np.cross(robot.get_angular_velocity(),offset)
             packet=dict(robot_type=args.robot,epoch=epoch,time=world.current_time,position=p,orientation=q,linear=base_velocity,angular=robot.get_angular_velocity(),joints=joint_names,joint_positions=robot.get_joint_positions()[indices],joint_velocities=robot.get_joint_velocities()[indices],contacts=list(contacts.values()))
+        packet['applied_command']=list(control.output)
         if sensors:packet.update(sensors.sample(round(world.current_time*100),world.current_time,rendered=(world.did_render if args.robot=='go2' else steps%10==0)))
         ipc.publish(packet)
         if args.rtf>0:

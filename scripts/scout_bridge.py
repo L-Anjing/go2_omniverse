@@ -52,6 +52,10 @@ class Bridge(Node):
         self.packet_wall=0.
         self.cmd_count=0
         self.last_cmd_wall=0.
+        self.last_cmd=None
+        self.applied_cmd=None
+        self.measured_yaw_rate=None
+        self.first_motion_logged=False
         self.previous_joint=None
         self.wheel_pose=np.zeros(3)
         self.last_odom=-1.
@@ -87,9 +91,15 @@ class Bridge(Node):
     def status(self):
         sources=sorted({e.node_name for e in self.get_publishers_info_by_topic('/cmd_vel')})
         subscriptions={topic:self.count_subscribers(topic) for topic in ('/odom','/livox/lidar','/thermal/image_raw')}
-        print('BRIDGE_STATUS '+str(dict(sim_time=round(self.sim_time,2) if self.sim_time is not None else None,sensor_age_wall=round(time.monotonic()-self.packet_wall,2),subscribers=subscriptions,cmd_sources=sources,cmd_received=self.cmd_count,cmd_age_wall=round(time.monotonic()-self.last_cmd_wall,2) if self.cmd_count else None)),flush=True)
+        print('BRIDGE_STATUS '+str(dict(sim_time=round(self.sim_time,2) if self.sim_time is not None else None,sensor_age_wall=round(time.monotonic()-self.packet_wall,2),subscribers=subscriptions,cmd_sources=sources,cmd_received=self.cmd_count,cmd_age_wall=round(time.monotonic()-self.last_cmd_wall,2) if self.cmd_count else None,
+            received_twist=self.last_cmd,applied_v_w=self.applied_cmd,measured_yaw_rate=self.measured_yaw_rate)),flush=True)
     def command(self,m):
         self.cmd_count+=1;self.last_cmd_wall=time.monotonic()
+        self.last_cmd=[m.linear.x,m.linear.y,m.angular.z]
+        if not self.first_motion_logged and any(v!=0. for v in self.last_cmd):
+            self.first_motion_logged=True
+            print('BRIDGE_FIRST_MOTION '+str(dict(sim_time=self.sim_time,received_twist=self.last_cmd,
+                cmd_sources=sorted({e.node_name for e in self.get_publishers_info_by_topic('/cmd_vel')}))),flush=True)
         if self.sim_time is not None and time.monotonic()-self.packet_wall < .35:
             self.connection.send(dict(twist=[m.linear.x,m.linear.y,m.angular.z],source_time=self.sim_time))
     def reset(self,request,response):
@@ -117,9 +127,12 @@ class Bridge(Node):
         t=p['time'];previous_time=self.sim_time
         if previous_time is not None and (t<previous_time or p.get('epoch',0)!=self.epoch):
             self.previous_joint=None;self.wheel_pose[:]=0;self.last_odom=-1;self.reset_pending=False
+            self.first_motion_logged=False
             self.static_republish_until=time.monotonic()+1
         self.epoch=p.get('epoch',0)
         self.sim_time=t;self.packet_wall=time.monotonic()
+        self.applied_cmd=p['applied_command']
+        self.measured_yaw_rate=float((rotation(p['orientation']).T@p['angular'])[2])
         self.pubs['clock'].publish(Clock(clock=stamp(t)))
         if time.monotonic()<self.static_republish_until and time.monotonic()>self.static_next:
             self.static_tf.sendTransform(self.static_transforms);self.static_next=time.monotonic()+.2
@@ -171,7 +184,7 @@ class Bridge(Node):
             m=Imu();m.header.stamp=stamp(a['time']);m.header.frame_id='livox_imu_frame'
             m.orientation=quat(a['orientation']);m.angular_velocity=Vector3(**dict(zip(('x','y','z'),map(float,a['ang_vel']))));m.linear_acceleration=Vector3(**dict(zip(('x','y','z'),map(float,a['lin_acc']))));self.pubs['imu'].publish(m)
         if 'lidar' in p:
-            scan=p['lidar'];xyz=np.asarray(scan['data'],dtype='<f4');m=PointCloud2();m.header.stamp=stamp(scan['time']);m.header.frame_id='livox_frame';m.height=1;m.width=len(xyz);m.point_step=12;m.row_step=m.width*12;m.is_dense=bool(np.isfinite(xyz).all());m.is_bigendian=False
+            scan=p['lidar'];xyz=np.asarray(scan['data'],dtype='<f4');m=PointCloud2();m.header.stamp=stamp(scan['time']);m.header.frame_id=scan['frame_id'];m.height=1;m.width=len(xyz);m.point_step=12;m.row_step=m.width*12;m.is_dense=bool(np.isfinite(xyz).all());m.is_bigendian=False
             m.fields=[PointField(name=name,offset=i*4,datatype=PointField.FLOAT32,count=1) for i,name in enumerate(('x','y','z'))];m.data=xyz.tobytes();self.pubs['lidar'].publish(m)
         if 'thermal' in p:
             a=p['thermal'];raw=np.asarray(a['data'],dtype='<u2');m=Image();m.header.stamp=stamp(a['time']);m.header.frame_id=self.config['thermal_camera']['optical_frame_id'];m.height,m.width=raw.shape;m.encoding='mono16';m.is_bigendian=False;m.step=m.width*2;m.data=raw.tobytes()

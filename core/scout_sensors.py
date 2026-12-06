@@ -9,6 +9,7 @@ from pxr import UsdGeom, Gf
 from isaacsim.sensors.physics import IMUSensor
 from isaacsim.core.utils.rotations import euler_angles_to_quat
 from core.synthetic_temperature import semantic_temperature_counts
+from core.scout_lidar import world_scan
 
 def host_array(value):
     if hasattr(value,'detach'):return value.detach().cpu().numpy().copy()
@@ -80,7 +81,7 @@ class ScoutSensors:
         if not ok:raise RuntimeError('RTX LiDAR creation failed')
         self.lidar_product=rep.create.render_product(str(lidar.GetPath()),(1,1))
         self.lidar=rep.AnnotatorRegistry.get_annotator('RtxSensorCpuIsaacCreateRTXLidarScanBuffer',
-            init_params={'transformPoints':False})
+            init_params={'transformPoints':True,'outputTimestamp':True})
         self.lidar.attach([self.lidar_product])
         import carb
         carb.settings.get_settings().set('/isaaclab/render/rtx_sensors',True)
@@ -121,11 +122,17 @@ class ScoutSensors:
                 fx=t['width']*self.camera.GetFocalLengthAttr().Get()/self.camera.GetHorizontalApertureAttr().Get()
                 fy=t['height']*self.camera.GetFocalLengthAttr().Get()/self.camera.GetVerticalApertureAttr().Get()
                 result['thermal']=dict(data=raw,time=stamp,fx=fx,fy=fy,cx=t['width']/2,cy=t['height']/2)
-            scan=self.lidar.get_data()
-            if isinstance(scan,dict) and np.asarray(scan.get('data',[])).size:
-                result['lidar']=dict(data=np.asarray(scan['data'],dtype=np.float32).reshape(-1,3).copy(),time=stamp)
+        # LiDAR cadence is independent of the thermal camera frequency. Do not
+        # republish a retained scan under a new physics/read-time timestamp.
+        if rendered:
+            scan=world_scan(self.lidar.get_data(),self.last_lidar,stamp)
+            if scan is not None:
+                result['lidar']=scan
+                self.last_lidar=scan['time']
         if 'lidar' in result:self.last_lidar_shape=list(result['lidar']['data'].shape)
         if stamp>=self.next_diagnostic:
             self.next_diagnostic=stamp+1
-            print('SENSOR_STATE '+json.dumps(dict(imu_time=imu['time'],lidar_shape=self.last_lidar_shape,thermal='thermal' in result)),flush=True)
+            print('SENSOR_STATE '+json.dumps(dict(imu_time=imu['time'],lidar_shape=self.last_lidar_shape,
+                lidar_frame='odom',lidar_time=self.last_lidar,lidar_age=stamp-self.last_lidar if self.last_lidar>=0 else None,
+                thermal='thermal' in result)),flush=True)
         return result
